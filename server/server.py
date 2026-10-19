@@ -14,7 +14,7 @@ from shared.config import (
     NET_PORT, NET_TICK_DT, PLAYER_H, PLAYER_MAX_HP, PLAYER_W,
     PROJECTILE_GRAVITY,
     PROJECTILE_DAMAGE, PROJECTILE_KNOCKBACK, PROJECTILE_LIFETIME,
-    ROUND_END_DELAY, UPGRADE_DRAFT_TIMEOUT, WIDTH,
+    ROUND_END_DELAY, UPGRADE_DRAFT_DELAY, WIDTH,
 )
 from shared.level import MAPS, get_map
 from shared.protocol import (
@@ -133,6 +133,7 @@ class GameServer:
         self.match_winner_id = None
         self.draft_player_ids = set()
         self.phase_until = 0.0
+        self.draft_pending = False
 
     def _welcome(self, sock, address, player_id):
         player = self.players[player_id]
@@ -220,7 +221,7 @@ class GameServer:
             for key in ("eyes_style", "mouth_style", "weapon_style"):
                 style = message.get(key, 0)
                 if (isinstance(style, bool) or not isinstance(style, int)
-                        or style not in (0, 1)):
+                        or style not in (0, 1, 2)):
                     self._send(sock, address, {
                         "type": MSG_REJECT, "reason": "invalid_appearance",
                     })
@@ -329,7 +330,7 @@ class GameServer:
                 return
             if any(
                 isinstance(style, bool) or not isinstance(style, int)
-                or style not in (0, 1)
+                or style not in (0, 1, 2)
                 for style in appearance.values()
             ):
                 return
@@ -462,6 +463,7 @@ class GameServer:
         if len(self.players) < 2 and self.phase != "match_over":
             self.phase = "waiting"
             self.winner_id = None
+            self.draft_pending = False
             self.projectiles.clear()
 
     def _start_round(self):
@@ -469,6 +471,7 @@ class GameServer:
         self.phase = "playing"
         self.winner_id = None
         self.match_winner_id = None
+        self.draft_pending = False
         self.projectiles.clear()
         available_maps = [
             game_map for game_map in MAPS
@@ -500,6 +503,7 @@ class GameServer:
             else None
         )
         self.projectiles.clear()
+        self.draft_pending = False
         if not offer_upgrades:
             self.draft_player_ids.clear()
             for player in self.players.values():
@@ -513,9 +517,21 @@ class GameServer:
                 self.phase_until = 0.0
             return
 
+        self.phase = "round_over"
+        self.phase_until = now + UPGRADE_DRAFT_DELAY
+        self.draft_pending = True
+        self.draft_player_ids.clear()
+        for player in self.players.values():
+            player["upgrade_choices"] = []
+            player["upgrade_selected"] = True
+
+    def _start_draft(self, now):
         self.phase = "draft"
-        self.phase_until = now + UPGRADE_DRAFT_TIMEOUT
-        self.draft_player_ids = set(self.players) - ({winner_id} if winner_id else set())
+        self.phase_until = 0.0
+        self.draft_pending = False
+        self.draft_player_ids = set(self.players) - (
+            {self.winner_id} if self.winner_id else set()
+        )
         for player_id, player in self.players.items():
             player["upgrade_choices"] = (
                 get_upgrade_choices(player["upgrades"])
@@ -539,9 +555,11 @@ class GameServer:
         if len(self.players) >= 2:
             self.phase_until = now + ROUND_END_DELAY
             self.phase = "round_over"
+            self.draft_pending = False
         else:
             self.phase = "waiting"
             self.phase_until = 0.0
+            self.draft_pending = False
 
     def _check_round_end(self, now):
         alive = [pid for pid, player in self.players.items() if player["alive"]]
@@ -563,22 +581,10 @@ class GameServer:
                 print(f"[SERVER] player {player_id} timed out")
                 self.remove_player(player_id)
 
-        if self.phase == "draft" and now >= self.phase_until:
-            for player_id in list(self.draft_player_ids):
-                player = self.players.get(player_id)
-                if player is None or player["upgrade_selected"]:
-                    continue
-                if player["upgrade_choices"]:
-                    card = random.choice(player["upgrade_choices"])
-                    upgrade_id = card["id"]
-                    player["upgrades"][upgrade_id] = (
-                        player["upgrades"].get(upgrade_id, 0) + 1
-                    )
-                player["upgrade_selected"] = True
-            self._finish_draft_if_ready(now)
-
         if self.phase == "round_over" and now >= self.phase_until:
-            if len(self.players) >= 2:
+            if self.draft_pending:
+                self._start_draft(now)
+            elif len(self.players) >= 2:
                 self._start_round()
             else:
                 self.phase = "waiting"

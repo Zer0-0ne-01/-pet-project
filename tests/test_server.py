@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from server.server import GameServer, step_player
-from shared.config import MATCH_WINS, NET_COLORS
+from shared.config import MATCH_WINS, NET_COLORS, ROUND_END_DELAY
 from shared.level import MAPS, Platform
 from shared.protocol import (
     MSG_JOIN, MSG_PROFILE, MSG_REJECT, MSG_SHOOT, MSG_START, MSG_UPGRADE,
@@ -111,7 +111,7 @@ class GameServerTests(unittest.TestCase):
             self.sock,
             {
                 "type": MSG_JOIN, "name": "Alice",
-                "eyes_style": 1, "mouth_style": 1, "weapon_style": 1,
+                "eyes_style": 2, "mouth_style": 2, "weapon_style": 2,
             },
             self.addresses[0],
             10.0,
@@ -119,7 +119,7 @@ class GameServerTests(unittest.TestCase):
         player = self.game.players[1]
         self.assertEqual(
             (player["eyes_style"], player["mouth_style"], player["weapon_style"]),
-            (1, 1, 1),
+            (2, 2, 2),
         )
 
         self.game.handle_message(
@@ -127,7 +127,7 @@ class GameServerTests(unittest.TestCase):
             {
                 "type": MSG_PROFILE, "name": "Alice",
                 "color": list(player["color"]),
-                "eyes_style": 0, "mouth_style": 1, "weapon_style": 0,
+                "eyes_style": 0, "mouth_style": 1, "weapon_style": 2,
             },
             self.addresses[0],
             10.1,
@@ -138,19 +138,19 @@ class GameServerTests(unittest.TestCase):
                 state_player["eyes_style"], state_player["mouth_style"],
                 state_player["weapon_style"],
             ),
-            (0, 1, 0),
+            (0, 1, 2),
         )
 
         self.game.handle_message(
             self.sock,
             {
                 "type": MSG_PROFILE, "name": "Alice",
-                "color": list(player["color"]), "weapon_style": 2,
+                "color": list(player["color"]), "weapon_style": 3,
             },
             self.addresses[0],
             10.2,
         )
-        self.assertEqual(player["weapon_style"], 0)
+        self.assertEqual(player["weapon_style"], 2)
 
     def test_join_after_host_starts_is_rejected(self):
         self.join(0, "Alice")
@@ -192,6 +192,7 @@ class GameServerTests(unittest.TestCase):
 
         self.game.tick(10.1, 1 / 30)
         self.assertEqual(self.game.phase, "round_over")
+        self.assertAlmostEqual(self.game.phase_until - 10.1, ROUND_END_DELAY)
         self.assertEqual(winner["score"], 1)
         self.assertEqual(self.game.winner_id, 1)
         self.assertFalse(winner["upgrade_choices"])
@@ -201,16 +202,22 @@ class GameServerTests(unittest.TestCase):
         self.assertEqual(self.game.phase, "playing")
         self.game.players[2]["alive"] = False
         self.game.tick(self.game.phase_until + 0.1, 1 / 30)
+        self.assertEqual(self.game.phase, "round_over")
+        self.assertTrue(self.game.draft_pending)
+        self.game.tick(self.game.phase_until, 1 / 30)
         self.assertEqual(self.game.phase, "draft")
         loser = self.game.players[2]
         self.assertTrue(loser["upgrade_choices"])
         card_id = loser["upgrade_choices"][0]["id"]
         self.game.handle_message(
             self.sock, {"type": MSG_UPGRADE, "upgrade": card_id},
-            self.addresses[1], 13.3,
+            self.addresses[1], 14.3,
         )
         self.assertEqual(loser["upgrades"][card_id], 1)
         self.assertEqual(self.game.phase, "round_over")
+        self.assertAlmostEqual(
+            self.game.phase_until - 14.3, ROUND_END_DELAY,
+        )
 
         previous_map = self.game.map_id
         self.game.tick(self.game.phase_until, 1 / 30)
@@ -477,7 +484,7 @@ class GameServerTests(unittest.TestCase):
         self.assertEqual(card_weights["double_jump"], RARITY_WEIGHTS["Редкая"])
         self.assertEqual(weighted_choice.call_count, 3)
 
-    def test_unclaimed_upgrade_is_granted_when_draft_times_out(self):
+    def test_draft_waits_one_second_and_has_no_timeout(self):
         self.join(0, "Alice")
         self.join(1, "Bob")
         self.start_match()
@@ -485,11 +492,24 @@ class GameServerTests(unittest.TestCase):
         self.game.players[1]["round_streak"] = 1
         self.game.players[2]["alive"] = False
         self.game.tick(10.1, 1 / 30)
+        self.assertEqual(self.game.phase, "round_over")
+        self.assertFalse(self.game.players[2]["upgrade_choices"])
+        draft_starts_at = self.game.phase_until
+        self.game.tick(draft_starts_at - 0.01, 1 / 30)
+        self.assertEqual(self.game.phase, "round_over")
+        self.game.tick(draft_starts_at, 1 / 30)
         self.assertEqual(self.game.phase, "draft")
 
         for player in self.game.players.values():
-            player["last_seen"] = self.game.phase_until
-        self.game.tick(self.game.phase_until, 1 / 30)
+            player["last_seen"] = 100.0
+        self.game.tick(100.0, 1 / 30)
+        self.assertEqual(self.game.phase, "draft")
+        self.assertEqual(sum(self.game.players[2]["upgrades"].values()), 0)
+        card_id = self.game.players[2]["upgrade_choices"][0]["id"]
+        self.game.handle_message(
+            self.sock, {"type": MSG_UPGRADE, "upgrade": card_id},
+            self.addresses[1], 100.1,
+        )
         self.assertEqual(self.game.phase, "round_over")
         self.assertEqual(sum(self.game.players[2]["upgrades"].values()), 1)
 
@@ -504,6 +524,7 @@ class GameServerTests(unittest.TestCase):
         self.game.players[4]["alive"] = False
 
         self.game.tick(10.1, 1 / 30)
+        self.game.tick(self.game.phase_until, 1 / 30)
 
         self.assertEqual(self.game.phase, "draft")
         self.assertFalse(self.game.players[1]["upgrade_choices"])
@@ -514,7 +535,7 @@ class GameServerTests(unittest.TestCase):
                 self.sock,
                 {"type": MSG_UPGRADE, "upgrade": choices[0]["id"]},
                 self.addresses[player_id - 1],
-                10.2,
+                11.2,
             )
         self.assertEqual(self.game.phase, "round_over")
         for player_id in (2, 3, 4):
@@ -532,12 +553,13 @@ class GameServerTests(unittest.TestCase):
         loser["alive"] = False
 
         self.game.tick(10.1, 1 / 30)
+        self.game.tick(self.game.phase_until, 1 / 30)
         self.assertEqual(self.game.phase, "draft")
         self.assertEqual(self.game.match_winner_id, 1)
         card_id = loser["upgrade_choices"][0]["id"]
         self.game.handle_message(
             self.sock, {"type": MSG_UPGRADE, "upgrade": card_id},
-            self.addresses[1], 10.2,
+            self.addresses[1], 11.2,
         )
         self.assertEqual(self.game.phase, "round_over")
         self.assertEqual(winner["score"], 2)
@@ -570,6 +592,8 @@ class GameServerTests(unittest.TestCase):
                     for player in self.game.players.values()
                 ))
             else:
+                self.assertEqual(self.game.phase, "round_over")
+                self.game.tick(self.game.phase_until, 1 / 30)
                 self.assertEqual(self.game.phase, "draft")
                 self.assertEqual(self.game.players[1]["round_streak"], 0)
                 self.assertEqual(self.game.players[1]["score_squares"], 1)

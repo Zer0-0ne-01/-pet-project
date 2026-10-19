@@ -5,6 +5,9 @@ from typing import NamedTuple
 
 from shared.config import HEIGHT, WIDTH
 
+_MAP_SCALE_X = WIDTH / 1024
+_MAP_SCALE_Y = HEIGHT / 768
+
 
 class Platform(NamedTuple):
     x: float
@@ -22,7 +25,19 @@ class GameMap(NamedTuple):
     platforms: tuple
 
 
-GROUND_Y = HEIGHT - 60
+GROUND_HEIGHT = round(60 * _MAP_SCALE_Y)
+GROUND_Y = HEIGHT - GROUND_HEIGHT
+
+
+def _platform(x, y, width, height):
+    return Platform(
+        round(x * _MAP_SCALE_X),
+        round(y * _MAP_SCALE_Y),
+        round(width * _MAP_SCALE_X),
+        round(height * _MAP_SCALE_Y),
+    )
+
+
 # Цвета как в ROUNDS: глубокий темный фон, платформы чуть светлее
 ARENA_BACKGROUND = (24, 24, 32)
 PLATFORM_COLOR = (45, 45, 55)
@@ -32,45 +47,45 @@ MAPS = (
     GameMap(
         "classic", "Классика", ARENA_BACKGROUND, PLATFORM_COLOR, PLATFORM_TOP_COLOR,
         (
-            Platform(0, GROUND_Y, WIDTH, 60),
-            Platform(150, 620, 180, 24),
-            Platform(780, 620, 180, 24),
-            Platform(480, 510, 200, 24),
+            Platform(0, GROUND_Y, WIDTH, GROUND_HEIGHT),
+            _platform(150, 620, 180, 24),
+            _platform(780, 620, 180, 24),
+            _platform(480, 510, 200, 24),
         ),
     ),
     GameMap(
         "crossfire", "Перекрёстный огонь",
         ARENA_BACKGROUND, PLATFORM_COLOR, PLATFORM_TOP_COLOR,
         (
-            Platform(0, GROUND_Y, WIDTH, 60),
-            Platform(95, 610, 210, 24),
-            Platform(719, 610, 210, 24),
-            Platform(407, 560, 210, 24),
-            Platform(235, 465, 180, 24),
-            Platform(609, 465, 180, 24),
+            Platform(0, GROUND_Y, WIDTH, GROUND_HEIGHT),
+            _platform(95, 610, 210, 24),
+            _platform(719, 610, 210, 24),
+            _platform(407, 560, 210, 24),
+            _platform(235, 465, 180, 24),
+            _platform(609, 465, 180, 24),
         ),
     ),
     GameMap(
         "towers", "Башни", ARENA_BACKGROUND, PLATFORM_COLOR, PLATFORM_TOP_COLOR,
         (
-            Platform(0, GROUND_Y, WIDTH, 60),
-            Platform(120, 620, 190, 24),
-            Platform(714, 620, 190, 24),
-            Platform(418, 620, 188, 24),
-            Platform(265, 510, 185, 24),
-            Platform(574, 510, 185, 24),
+            Platform(0, GROUND_Y, WIDTH, GROUND_HEIGHT),
+            _platform(120, 620, 190, 24),
+            _platform(714, 620, 190, 24),
+            _platform(418, 620, 188, 24),
+            _platform(265, 510, 185, 24),
+            _platform(574, 510, 185, 24),
         ),
     ),
     GameMap(
         "high_ground", "Высота",
         ARENA_BACKGROUND, PLATFORM_COLOR, PLATFORM_TOP_COLOR,
         (
-            Platform(0, GROUND_Y, WIDTH, 60),
-            Platform(80, 630, 200, 24),
-            Platform(744, 630, 200, 24),
-            Platform(300, 545, 180, 24),
-            Platform(544, 545, 180, 24),
-            Platform(422, 435, 180, 24),
+            Platform(0, GROUND_Y, WIDTH, GROUND_HEIGHT),
+            _platform(80, 630, 200, 24),
+            _platform(744, 630, 200, 24),
+            _platform(300, 545, 180, 24),
+            _platform(544, 545, 180, 24),
+            _platform(422, 435, 180, 24),
         ),
     ),
 )

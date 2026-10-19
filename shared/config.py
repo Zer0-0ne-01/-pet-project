@@ -2,7 +2,7 @@
 """Общие константы для клиента и сервера Shuffling."""
 
 # --- ЭКРАН ---
-WIDTH, HEIGHT = 1024, 768
+WIDTH, HEIGHT = 1920, 1080
 FPS = 60
 
 # --- СЕТЬ ---
@@ -13,8 +13,8 @@ NET_TICK_DT = 1.0 / 30.0           # серверный тик — 30 Гц
 NET_MAX_PLAYERS = 4
 NET_PLAYER_TIMEOUT = 10.0
 NET_JOIN_RETRY = 1.0
-ROUND_END_DELAY = 3.0
-UPGRADE_DRAFT_TIMEOUT = 20.0
+ROUND_END_DELAY = 1.0
+UPGRADE_DRAFT_DELAY = 1.0
 MATCH_END_DELAY = 6.0
 MATCH_WINS = 2
 
@@ -33,12 +33,12 @@ JUMP_BUFFER_TIME = 0.12            # сек — «память» о нажати
 
 # Яркие, неоновые цвета как в ROUNDS
 NET_COLORS = [
-    (255, 126, 38),   # Neon Orange (Player 1)
-    (52, 202, 255),   # Cyan (Player 2)
+    (52, 224, 255),   # Electric cyan (Player 1)
+    (255, 76, 190),   # Holographic magenta (Player 2)
     (255, 216, 74),   # Yellow
-    (100, 239, 155),  # Neon Green
-    (193, 122, 255),  # Purple
-    (255, 108, 190),  # Pink
+    (255, 133, 66),   # Neon orange
+    (157, 113, 255),  # Violet
+    (100, 239, 182),  # Neon mint
 ]
 
 # --- СНАРЯДЫ ---

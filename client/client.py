@@ -31,7 +31,12 @@ from shared.protocol import (
 from shared.level import get_map
 from client.ui import (
     draw_arcade_backdrop, draw_crosshair, draw_panel,
-    draw_round_scoreboard,
+    draw_round_scoreboard, draw_aa_circle, draw_aa_line, CYAN, CORAL, GOLD,
+    draw_color_orb, draw_bottom_scrim, draw_ambient_grain,
+)
+from client.display import (
+    create_canvas, ensure_fullscreen, mouse_canvas_position, present,
+    to_canvas_position,
 )
 
 
@@ -65,6 +70,7 @@ class RemotePlayer:
         self.vx = 0.0
         self.vy = 0.0
         self.anim_phase = 0.0  # Фаза для анимации ходьбы
+        self.hurt_at = 0.0
 
         self.prev_x = x
         self.prev_y = y
@@ -188,6 +194,7 @@ class ParticleSystem:
     def __init__(self):
         self.particles = []
         self.surface = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        self.shockwaves = []
 
     def burst(self, x, y, color, count=10, speed=180.0, size=5.0):
         remaining = max(0, 200 - len(self.particles))
@@ -203,6 +210,10 @@ class ParticleSystem:
                 random.uniform(0.2, 0.4), # Быстро исчезают, как в ROUNDS
                 random.choice((True, False)),
             ))
+
+    def impact(self, x, y, color):
+        self.burst(x, y, color, count=18, speed=230, size=6)
+        self.shockwaves.append((x, y, tuple(color), 0.0, 0.24))
 
     def update_and_draw(self, screen, dt):
         self.surface.fill((0, 0, 0, 0))
@@ -229,6 +240,20 @@ class ParticleSystem:
                 pygame.draw.rect(self.surface, color, rect)
             else:
                 pygame.gfxdraw.filled_circle(self.surface, *center, radius, color)
+        rings = []
+        for x, y, color, age, lifetime in self.shockwaves:
+            age += dt
+            if age >= lifetime:
+                continue
+            progress = age / lifetime
+            radius = round(4 + progress * 36)
+            alpha = round(180 * (1 - progress))
+            pygame.draw.circle(
+                self.surface, (*color, alpha), (round(x), round(y)),
+                radius, max(1, round(3 * (1 - progress))),
+            )
+            rings.append((x, y, color, age, lifetime))
+        self.shockwaves = rings
         self.particles = alive
         screen.blit(self.surface, (0, 0))
 
@@ -247,41 +272,333 @@ def _make_glow(color, radius, alpha):
     return glow
 
 
+@lru_cache(maxsize=32)
+def _make_player_aura(color, diameter):
+    aura = pygame.Surface((diameter, diameter), pygame.SRCALPHA)
+    center = (diameter // 2, diameter // 2)
+    for layer in range(9, 0, -1):
+        radius = diameter * layer // 18
+        opacity = 7 + (9 - layer) * 4
+        pygame.gfxdraw.filled_circle(aura, *center, radius, (*color, opacity))
+    return aura
+
+
+@lru_cache(maxsize=32)
+def _make_platform_glow(width, height, color):
+    glow = pygame.Surface((width + 28, height + 22), pygame.SRCALPHA)
+    pygame.draw.rect(
+        glow, (*color, 32), (14, 7, width, height + 12), border_radius=6,
+    )
+    return glow
+
+
+@lru_cache(maxsize=32)
+def _make_dynamic_light(color, diameter):
+    light = pygame.Surface((diameter, diameter), pygame.SRCALPHA)
+    center = (diameter // 2, diameter // 2)
+    for layer in range(24, 0, -1):
+        radius = diameter * layer // 48
+        alpha = max(1, round((25 - layer) * 0.8))
+        pygame.draw.circle(light, (*color, alpha), center, radius)
+    return light
+
+
 @lru_cache(maxsize=96)
 def _make_player_body(color, width, height):
     scale = 4
     body = pygame.Surface((width * scale, height * scale), pygame.SRCALPHA)
-    bounds = pygame.Rect(2 * scale, 2 * scale,
-                         (width - 4) * scale, (height - 4) * scale)
-    pygame.draw.ellipse(body, (5, 9, 20), bounds.inflate(4 * scale, 4 * scale))
-    pygame.draw.ellipse(body, color, bounds)
-    inner = bounds.inflate(-6 * scale, -6 * scale)
-    pygame.draw.ellipse(
-        body,
-        tuple(min(255, channel + 24) for channel in color),
-        pygame.Rect(inner.x, inner.y, inner.width, max(scale, inner.height // 2)),
+    w, h = width * scale, height * scale
+    shell = [
+        (w // 2, 0), (w * 4 // 5, h // 8), (w, h * 2 // 5),
+        (w * 9 // 10, h * 4 // 5), (w * 3 // 5, h),
+        (w * 2 // 5, h), (w // 10, h * 4 // 5), (0, h * 2 // 5),
+        (w // 5, h // 8),
+    ]
+    armor_color = tuple(round(channel * 0.30 + 11) for channel in color)
+    outline = tuple(round(channel * 0.58) for channel in color)
+    pygame.gfxdraw.filled_polygon(body, shell, armor_color)
+    pygame.gfxdraw.aapolygon(body, shell, outline)
+
+    inner = [
+        (w // 2, h // 10), (w * 4 // 5, h // 4), (w * 4 // 5, h * 3 // 5),
+        (w * 3 // 5, h * 4 // 5), (w * 2 // 5, h * 4 // 5),
+        (w // 5, h * 3 // 5), (w // 5, h // 4),
+    ]
+    pygame.gfxdraw.filled_polygon(body, inner, color)
+    pygame.gfxdraw.aapolygon(body, inner, tuple(min(255, c + 32) for c in color))
+    pygame.draw.line(
+        body, tuple(min(255, c + 62) for c in color),
+        (w // 3, h // 4), (w * 2 // 3, h // 4), max(1, scale),
     )
-    pygame.draw.ellipse(body, (5, 9, 20), bounds, 2 * scale)
+
+    core_center = (w // 2, h * 11 // 20)
+    core_radius = max(scale * 2, min(w, h) // 8)
+    pygame.draw.circle(body, tuple(round(c * 0.30) for c in color),
+                       core_center, core_radius + scale * 2)
+    pygame.draw.circle(body, tuple(min(255, c + 44) for c in color),
+                       core_center, core_radius)
+    pygame.draw.circle(body, (231, 255, 255),
+                       (core_center[0] - scale, core_center[1] - scale),
+                       max(scale, core_radius // 3))
     return pygame.transform.smoothscale(body, (width, height))
+
+
+def _draw_capsule(surface, color, start, end, width, highlight=None):
+    """Draw a rounded, antialiased limb segment."""
+    width = max(2, round(width))
+    draw_aa_line(surface, color, start, end, width)
+    radius = max(1, width // 2)
+    draw_aa_circle(surface, color, start, radius)
+    draw_aa_circle(surface, color, end, radius)
+    if highlight is not None and width >= 5:
+        draw_aa_line(
+            surface, highlight, start, end, max(1, width // 4),
+        )
+
+
+@lru_cache(maxsize=48)
+def _make_player_shadow(width, height):
+    shadow = pygame.Surface((width, height), pygame.SRCALPHA)
+    for inset, alpha in ((0, 34), (4, 28), (8, 19), (12, 9)):
+        ellipse = pygame.Rect(
+            inset, height // 3 + inset // 2,
+            max(1, width - inset * 2), max(1, height // 2 - inset),
+        )
+        pygame.draw.ellipse(shadow, (0, 1, 13, alpha), ellipse)
+    return shadow
+
+
+def _draw_player_face(screen, cx, cy, color, aim_dir, eyes_style, mouth_style,
+                      hurt, eye_radius, visual_scale=1.0, now=0.0,
+                      player_id=0):
+    scale = 4
+    face_width = max(1, round(PLAYER_W * visual_scale))
+    face_height = max(1, round(PLAYER_H * visual_scale))
+    face = pygame.Surface((face_width * scale, face_height * scale), pygame.SRCALPHA)
+    center_x = face_width * scale // 2
+    center_y = face_height * scale // 2
+    unit = visual_scale * scale
+    shift_x = round(aim_dir.x * 2 * unit)
+    shift_y = round(aim_dir.y * 2 * unit)
+    eye_y = center_y - round(7 * unit) + shift_y // 2
+    radius = max(2, round(eye_radius * scale))
+    blinking = (now + player_id * 0.37) % 3.8 < 0.13
+    face_dark = tuple(round(channel * 0.30) for channel in color)
+    face_glow = (90, 245, 255)
+    eye_y = center_y - round(6 * unit) + shift_y // 2
+    eye_radius = max(round(4 * unit), radius + round(2 * unit))
+
+    if eyes_style == 0:
+        visor = pygame.Rect(
+            center_x - round(13 * unit) + shift_x, eye_y - round(3 * unit),
+            round(26 * unit), round(7 * unit),
+        )
+        pygame.draw.rect(face, face_dark, visor.inflate(round(2 * unit), round(2 * unit)),
+                         border_radius=round(4 * unit))
+        pygame.draw.rect(
+            face, (74, 219, 245) if not blinking else (36, 76, 100),
+            visor, border_radius=round(3 * unit),
+        )
+        if not blinking:
+            pygame.draw.line(
+                face, (242, 255, 255),
+                (visor.x + round(4 * unit), visor.y + round(1.5 * unit)),
+                (visor.x + round(10 * unit), visor.y + round(1.5 * unit)),
+                max(1, round(unit)),
+            )
+    elif eyes_style == 1:
+        for offset in (-round(7 * unit), round(7 * unit)):
+            eye_x = center_x + offset + shift_x
+            eye_rect = pygame.Rect(
+                eye_x - eye_radius, eye_y - round(5 * unit),
+                eye_radius * 2, round(10 * unit),
+            )
+            pygame.draw.ellipse(face, face_dark, eye_rect.inflate(round(2 * unit), round(2 * unit)))
+            pygame.draw.ellipse(
+                face, (78, 229, 245) if not blinking else (34, 75, 92),
+                eye_rect,
+            )
+            if not blinking:
+                pygame.draw.ellipse(
+                    face, (245, 255, 255),
+                    pygame.Rect(eye_x - round(2 * unit), eye_y - round(3 * unit),
+                                round(3 * unit), round(3 * unit)),
+                )
+                pygame.draw.ellipse(
+                    face, face_dark,
+                    pygame.Rect(eye_x + round(unit), eye_y, round(2 * unit),
+                                round(3 * unit)),
+                )
+    else:
+        eye_rect = pygame.Rect(
+            center_x - round(7 * unit) + shift_x, eye_y - round(7 * unit),
+            round(14 * unit), round(14 * unit),
+        )
+        pygame.draw.ellipse(face, face_dark, eye_rect.inflate(round(3 * unit), round(3 * unit)))
+        pygame.draw.ellipse(
+            face, (67, 198, 232) if not blinking else (34, 75, 92),
+            eye_rect,
+        )
+        if not blinking:
+            pygame.draw.ellipse(
+                face, (18, 69, 96),
+                eye_rect.inflate(-round(4 * unit), -round(4 * unit)),
+            )
+            pygame.draw.circle(
+                face, (235, 255, 255),
+                (eye_rect.centerx - round(2 * unit), eye_rect.centery - round(2 * unit)),
+                max(1, round(2 * unit)),
+            )
+
+    mouth_y = center_y + round(9 * unit)
+    if hurt > 0.1:
+        mouth = pygame.Rect(
+            center_x - round(3 * unit), mouth_y - round(2 * unit),
+            max(2, round(6 * unit)), max(3, round((4 + hurt * 5) * unit)),
+        )
+        pygame.draw.ellipse(face, face_dark, mouth)
+    elif mouth_style == 0:
+        _draw_capsule(
+            face, face_glow, (center_x - round(4 * unit), mouth_y),
+            (center_x + round(4 * unit), mouth_y), max(2, round(unit)),
+        )
+    elif mouth_style == 2:
+        mouth = pygame.Rect(
+            center_x - round(4 * unit), mouth_y - round(2 * unit),
+            max(2, round(8 * unit)), max(3, round(4 * unit)),
+        )
+        pygame.draw.ellipse(face, face_dark, mouth)
+        for offset in (-round(2 * unit), 0, round(2 * unit)):
+            pygame.draw.line(
+                face, (66, 177, 197),
+                (center_x + offset, mouth.y + round(unit)),
+                (center_x + offset, mouth.bottom - round(unit)),
+                max(1, round(unit / 2)),
+            )
+    else:
+        points = [
+            (
+                center_x + round((index - 4) * unit),
+                mouth_y + round(
+                    2 * unit * (1 - ((index - 4) / 4) ** 2) - unit
+                ),
+            )
+            for index in range(9)
+        ]
+        for start, end in zip(points, points[1:]):
+            _draw_capsule(face, face_glow, start, end, max(2, round(unit)))
+
+    smooth_face = pygame.transform.smoothscale(
+        face, (face_width, face_height),
+    )
+    screen.blit(smooth_face, smooth_face.get_rect(center=(cx, cy)))
 
 
 def draw_arena_background(screen):
     draw_arcade_backdrop(screen, animate=False)
 
 
+def draw_dynamic_lighting(screen, players, projectiles, now, shot_at=0.0,
+                          shot_position=None):
+    for player in players.values():
+        if player.alive:
+            x, y = player.render_pos(now)
+            light = _make_dynamic_light(tuple(player.color), 144)
+            screen.blit(
+                light, light.get_rect(center=(round(x), round(y))),
+            )
+    for projectile in projectiles.values():
+        x, y = projectile.render_pos(now)
+        light = _make_dynamic_light(tuple(projectile.color), 96)
+        screen.blit(
+            light, light.get_rect(center=(round(x), round(y))),
+        )
+    if now - shot_at < 0.12 and shot_at > 0 and shot_position is not None:
+        alpha = max(0.0, 1.0 - (now - shot_at) / 0.12)
+        light = _make_dynamic_light((255, 214, 118), 190)
+        light.set_alpha(round(255 * alpha))
+        screen.blit(light, light.get_rect(center=shot_position))
+
+
+@lru_cache(maxsize=1)
+def _make_reflection_surface():
+    return pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+
+
+def draw_platform_reflections(screen, platforms, players, projectiles, now):
+    reflections = _make_reflection_surface()
+    reflections.fill((0, 0, 0, 0))
+    for platform in platforms:
+        left, right = int(platform.x), int(platform.x + platform.w)
+        top, bottom = int(platform.y), int(platform.y + platform.h)
+        for player in players.values():
+            x, y = player.render_pos(now)
+            if player.alive and left + 6 <= x <= right - 6 and abs(y + PLAYER_H / 2 - top) < 28:
+                reflection = pygame.Rect(round(x - 14), top + 2, 28, min(8, bottom - top - 2))
+                pygame.draw.ellipse(reflections, (*player.color, 36), reflection)
+        for projectile in projectiles.values():
+            x, y = projectile.render_pos(now)
+            if left <= x <= right and abs(y - top) < 16:
+                pygame.draw.line(
+                    reflections, (*projectile.color, 62),
+                    (round(x - 9), top + 2), (round(x + 9), top + 2), 2,
+                )
+    screen.blit(reflections, (0, 0))
+
+
 def draw_platforms(screen, platforms, platform_color, platform_top_color):
+    edge_color = tuple(
+        round(channel * 0.25 + neon * 0.75)
+        for channel, neon in zip(platform_top_color, CYAN)
+    )
     for p in platforms:
         rect = pygame.Rect(int(p.x), int(p.y), int(p.w), int(p.h))
-        pygame.draw.rect(screen, (10, 17, 31), rect, border_radius=5)
-        pygame.draw.rect(screen, (31, 45, 62), rect, 1, border_radius=5)
-        pygame.draw.line(
-            screen, platform_top_color, (rect.left + 5, rect.top + 1),
-            (rect.right - 6, rect.top + 1), 3,
+        glow = _make_platform_glow(rect.width, rect.height, edge_color)
+        screen.blit(glow, (rect.x - 14, rect.y - 7))
+
+        shadow = pygame.Rect(rect.x + 5, rect.bottom - 1, rect.width - 10, 14)
+        pygame.draw.rect(screen, (11, 6, 29), shadow, border_radius=6)
+        pygame.draw.rect(screen, (16, 20, 44), rect, border_radius=5)
+        pygame.draw.rect(screen, (47, 57, 91), rect, 1, border_radius=5)
+        pygame.draw.rect(
+            screen, tuple(max(0, channel // 2) for channel in platform_color),
+            (rect.x + 3, rect.bottom - 7, rect.width - 6, 4), border_radius=2,
         )
-        pygame.draw.line(
-            screen, platform_color, (rect.left + 8, rect.bottom - 3),
-            (rect.right - 8, rect.bottom - 3), 1,
+        for inset in range(8, max(8, rect.width - 12), 24):
+            panel_x = rect.x + inset
+            draw_aa_line(
+                screen, (28, 39, 69), (panel_x, rect.top + 6),
+                (min(panel_x + 12, rect.right - 4), rect.top + 6), 1,
+            )
+        draw_aa_line(
+            screen, edge_color, (rect.left + 6, rect.top + 1),
+            (rect.right - 7, rect.top + 1), 3,
         )
+        draw_aa_line(
+            screen, tuple(min(255, channel + 55) for channel in edge_color),
+            (rect.left + 10, rect.top), (rect.right - 11, rect.top), 1,
+        )
+
+
+def draw_result_icon(screen, center, color, kind):
+    x, y = center
+    glow = _make_glow(tuple(color), 76, 76)
+    screen.blit(glow, glow.get_rect(center=center))
+    draw_aa_circle(screen, (12, 19, 36), center, 38)
+    draw_aa_circle(screen, color, center, 38, 2)
+    if kind == "trophy":
+        cup = [(x - 17, y - 19), (x + 17, y - 19), (x + 13, y + 1),
+               (x, y + 12), (x - 13, y + 1)]
+        pygame.gfxdraw.filled_polygon(screen, cup, color)
+        pygame.gfxdraw.aapolygon(screen, cup, (245, 255, 255))
+        pygame.draw.arc(screen, color, (x - 29, y - 17, 20, 27), math.pi / 2, math.pi * 1.5, 4)
+        pygame.draw.arc(screen, color, (x + 9, y - 17, 20, 27), -math.pi / 2, math.pi / 2, 4)
+        draw_aa_line(screen, color, (x, y + 11), (x, y + 23), 5)
+        draw_aa_line(screen, color, (x - 14, y + 25), (x + 14, y + 25), 5)
+        draw_aa_line(screen, color, (x - 9, y + 18), (x + 9, y + 18), 4)
+    elif kind == "check":
+        draw_aa_line(screen, color, (x - 19, y), (x - 5, y + 15), 7)
+        draw_aa_line(screen, color, (x - 5, y + 15), (x + 21, y - 16), 7)
 
 
 def draw_player(screen, x, y, color, facing, name, hp, alive, font,
@@ -289,164 +606,211 @@ def draw_player(screen, x, y, color, facing, name, hp, alive, font,
                 recoil=0.0, landed_at=0.0, max_hp=PLAYER_MAX_HP,
                 ammo=MAGAZINE_SIZE, reloading=False, reload_time=0.0,
                 reload_duration=0.0, eyes_style=0, mouth_style=0,
-                weapon_style=0):
-    """Рисует персонажа в стиле ROUNDS: боб + палочки-конечности + пушка."""
+                weapon_style=0, hurt_at=0.0, render_scale=1.0,
+                show_hud: bool = True):
+    """Draw a unified neon drone with an integrated, aimed weapon module."""
     if not alive:
         return
 
-    # --- 1. Физика и анимация (Squash & Stretch) ---
-    moving = abs(vx) > 25
-    
-    # Анимация ходьбы (синусоида)
-    if moving and on_ground:
-        # Используем player_id для рассинхронизации анимации у разных игроков
-        gait_phase = now * 15 + player_id * 1.5
-        gait = math.sin(gait_phase)
-    else:
-        gait = 0.0
-
-    # Эффект желе (Squash & Stretch)
-    stretch = 0.0
-    if not on_ground:
-        stretch = 0.15 if vy < -50 else 0.08
     landing = max(0.0, 1.0 - (now - landed_at) / 0.15) if landed_at else 0.0
-    
-    body_w = int(PLAYER_W * (1.0 - stretch * 0.4 + landing * 0.2))
-    body_h = int(PLAYER_H * (1.0 + stretch - landing * 0.3))
-    
-    # Легкое покачивание при ходьбе
-    bob = abs(math.sin(gait_phase)) * 2.0 if moving and on_ground else 0.0
-    cx, cy = int(x), int(y - bob)
+    body_w = max(1, round(PLAYER_W * render_scale * (1.0 + landing * 0.16)))
+    body_h = max(1, round(PLAYER_H * render_scale * (1.0 - landing * 0.20)))
+    unit = render_scale
+    jump_lift = max(0.0, min(1.0, -vy / 650.0))
+    moving = abs(vx) > 25
+    bob = math.sin(now * 3.2 + player_id) * 1.5 * unit
+    if moving and on_ground:
+        bob += abs(math.sin(now * 15 + player_id * 1.5)) * 2.0 * unit
+    cy_offset = bob - jump_lift * 2 * unit
+    cx, cy = int(x), int(y - cy_offset)
+    aura_size = max(body_w, body_h) * (2 if render_scale > 1.5 else 3)
+    aura = _make_player_aura(tuple(color), aura_size)
+    screen.blit(aura, aura.get_rect(center=(cx, cy)))
 
-    # --- 2. Конечности (Рисуются ПОД телом) ---
-    limb_color = (8, 13, 25)
-    limb_thickness = 3
-
-    # Keep grounded feet inside the collision box so they meet, not cross, platforms.
-    hip_y = cy + round(body_h * 0.22)
-    foot_y = (
-        round(y + PLAYER_H / 2 - 2)
-        if on_ground else cy + body_h // 2 + 8
+    shadow = _make_player_shadow(body_w * 2, max(12, body_h))
+    screen.blit(
+        shadow,
+        shadow.get_rect(center=(
+            cx, round(y + PLAYER_H * unit * 0.48 + 7 * unit),
+        )),
     )
-    for side in (-1, 1):
-        stride = gait * 4 * side if moving else 0.0
-        hip = (cx + side * 6, hip_y)
-        knee = (round(cx + side * 8 + stride * 0.5), round(hip_y + 6))
-        foot = (round(cx + side * 8 + stride), foot_y)
-        pygame.draw.line(screen, limb_color, hip, knee, limb_thickness)
-        pygame.draw.line(screen, limb_color, knee, foot, limb_thickness)
 
-    # --- 3. Тело ---
-    # Рисуем эллипс напрямую, чтобы squash & stretch работал идеально
+    armor = tuple(round(channel * 0.24 + 10) for channel in color)
+    armor_edge = tuple(round(channel * 0.45 + 22) for channel in color)
+    pod_width = max(5, round(7 * unit))
+    for side in (-1, 1):
+        pod_x = cx + side * round(body_w * 0.37)
+        pod_top = cy + round(body_h * 0.18)
+        pod_bottom = cy + round(body_h * 0.43)
+        _draw_capsule(
+            screen, armor, (pod_x, pod_top), (pod_x, pod_bottom),
+            pod_width, armor_edge,
+        )
+        glow = tuple(min(255, channel + 90) for channel in color)
+        _draw_capsule(
+            screen, glow,
+            (pod_x, pod_bottom + round(2 * unit)),
+            (pod_x, pod_bottom + round((5 + jump_lift * 3) * unit)),
+            max(2, round(2 * unit)),
+        )
+
     body_rect = pygame.Rect(0, 0, body_w, body_h)
     body_rect.center = (cx, cy)
-    
     body_surface = _make_player_body(tuple(color), body_w, body_h)
     screen.blit(body_surface, body_surface.get_rect(center=(cx, cy)))
 
-    # --- 4. Руки и Оружие (Рисуются ПОВЕРХ тела) ---
-    # Задняя рука (просто висит)
-    back_shoulder = (cx - facing * 8, cy - 2)
-    back_hand = (back_shoulder[0] - facing * 6, back_shoulder[1] + 10)
-    pygame.draw.line(screen, limb_color, back_shoulder, back_hand, limb_thickness)
-
-    # Передняя рука (с пушкой) — всегда смотрит на прицел
     if aim_target is None:
-        aim_target = (cx + facing * 100, cy)
-    
+        aim_target = (cx + facing * 100 * unit, cy)
     aim_angle = math.atan2(aim_target[1] - cy, aim_target[0] - cx)
     aim_dir = pygame.math.Vector2(math.cos(aim_angle), math.sin(aim_angle))
     grip_side = pygame.math.Vector2(-aim_dir.y, aim_dir.x)
     if grip_side.y < 0:
         grip_side = -grip_side
-    
-    # Отдача (recoil) откидывает руку назад
-    arm_length = 16 - (recoil * 6)
-    shoulder = pygame.math.Vector2(cx + aim_dir.x * 6, cy + aim_dir.y * 6)
-    hand = shoulder + aim_dir * arm_length
-    
-    # Локоть (изгиб руки)
-    elbow = shoulder + aim_dir * (arm_length * 0.5) + grip_side * 4
-    pygame.draw.line(screen, limb_color, shoulder, elbow, limb_thickness)
-    pygame.draw.line(screen, limb_color, elbow, hand, limb_thickness)
-
-    # --- 5. Оружие (Пистолет) ---
-    # Ствол
-    muzzle = hand + aim_dir * (19 if weapon_style == 1 else 14)
-    # Рукоятка
-    grip_start = hand + aim_dir * 4
-    grip_end = grip_start + grip_side * 8
-    
-    weapon_width = 9 if weapon_style == 1 else 6
-    pygame.draw.line(screen, (7, 12, 23), hand, muzzle, weapon_width)
-    if weapon_style == 1:
-        pygame.draw.line(
-            screen, (32, 95, 116), hand + aim_dir * 4,
-            muzzle - aim_dir * 2, 4,
-        )
-        pygame.draw.circle(
-            screen, (115, 232, 235),
-            (round(muzzle.x), round(muzzle.y)), 4,
-        )
-    pygame.draw.line(screen, (8, 15, 28), grip_start, grip_end, 5)
-    
-    # Блик на стволе
-    pygame.draw.line(screen, (190, 242, 240), hand + aim_dir * 6, muzzle - aim_dir * 2, 1)
-
-    # Keep the face unobstructed; eyes and mouth are drawn below.
-    pygame.draw.line(
-        screen, tuple(color),
-        (cx - 9, cy + 8), (cx - 5, cy + 12), 2,
+    mount = pygame.math.Vector2(
+        cx + aim_dir.x * body_w * 0.48,
+        cy + aim_dir.y * body_h * 0.14,
+    )
+    mount_joint = pygame.math.Vector2(
+        cx + aim_dir.x * body_w * 0.25,
+        cy + aim_dir.y * body_h * 0.08,
+    )
+    _draw_capsule(
+        screen, armor, (round(mount_joint.x), round(mount_joint.y)),
+        (round(mount.x), round(mount.y)), max(5, round(8 * unit)), armor_edge,
+    )
+    draw_aa_circle(
+        screen, armor_edge, (round(mount.x), round(mount.y)),
+        max(4, round(5 * unit)),
     )
 
-    # --- 6. Глаза ---
-    eye_y = cy - 7
-    eye_offset = 7
-    # Глаза смотрят в сторону прицела
-    eye_shift_x = int(aim_dir.x * 2)
-    eye_shift_y = int(aim_dir.y * 2)
-    
-    for offset in (-eye_offset, eye_offset):
-        eye_x = cx + eye_shift_x + offset
-        eye_position = (eye_x, eye_y + eye_shift_y)
-        if eyes_style == 0:
-            pygame.draw.circle(screen, (169, 255, 246), eye_position, 3)
-        else:
-            eye_rect = pygame.Rect(eye_x - 3, eye_position[1] - 2, 7, 3)
-            pygame.draw.rect(screen, (169, 255, 246), eye_rect, border_radius=1)
+    def weapon_point(forward, downward):
+        position = mount + aim_dir * (forward * unit) + grip_side * (downward * unit)
+        return round(position.x), round(position.y)
 
-    mouth_color = (11, 30, 41)
-    if mouth_style == 0:
-        pygame.draw.arc(
-            screen, mouth_color, pygame.Rect(cx - 6, cy + 1, 12, 9),
-            math.pi, math.tau, 2,
+    if weapon_style == 1:
+        weapon_shape = (
+            (-8, -5), (14, -5), (21, -2), (22, 1), (15, 4),
+            (12, 9), (5, 9), (2, 4), (-7, 2),
+        )
+        muzzle_distance = 26
+    elif weapon_style == 2:
+        weapon_shape = (
+            (-9, -6), (15, -6), (23, -4), (25, 0), (22, 4),
+            (15, 5), (12, 11), (4, 10), (1, 4), (-8, 3),
+        )
+        muzzle_distance = 29
+    else:
+        weapon_shape = (
+            (-7, -4), (10, -4), (17, -2), (18, 1), (9, 4),
+            (7, 10), (1, 9), (-2, 3), (-7, 1),
+        )
+        muzzle_distance = 20
+    weapon_points = [weapon_point(*point) for point in weapon_shape]
+    weapon_fill = (18, 31, 49) if weapon_style == 1 else (26, 34, 48)
+    weapon_outline = tuple(round(channel * 0.35 + 22) for channel in color)
+    pygame.gfxdraw.filled_polygon(screen, weapon_points, weapon_fill)
+    pygame.gfxdraw.aapolygon(screen, weapon_points, weapon_outline)
+    if weapon_style == 1:
+        _draw_capsule(
+            screen, (37, 99, 133), weapon_point(11, -5),
+            weapon_point(24, -4), max(3, round(4 * unit)),
+        )
+        _draw_capsule(
+            screen, color, weapon_point(2, -1), weapon_point(14, -1),
+            max(2, round(2.5 * unit)),
+        )
+        draw_aa_circle(screen, (218, 255, 255), weapon_point(12, -1),
+                       max(1, round(unit)))
+    elif weapon_style == 2:
+        _draw_capsule(
+            screen, (80, 77, 128), weapon_point(12, -5),
+            weapon_point(26, -4), max(4, round(6 * unit)),
+        )
+        _draw_capsule(
+            screen, (255, 207, 104), weapon_point(3, -1),
+            weapon_point(14, -1), max(3, round(3 * unit)),
+        )
+        _draw_capsule(
+            screen, color, weapon_point(8, 2), weapon_point(17, 2),
+            max(2, round(2 * unit)),
         )
     else:
-        pygame.draw.line(screen, mouth_color, (cx - 5, cy + 6), (cx + 5, cy + 6), 2)
+        _draw_capsule(
+            screen, (70, 91, 113), weapon_point(7, -5),
+            weapon_point(18, -4), max(2, round(2 * unit)),
+        )
+        _draw_capsule(
+            screen, color, weapon_point(1, -1), weapon_point(8, -1),
+            max(2, round(2 * unit)),
+        )
+    muzzle_position = mount + aim_dir * (muzzle_distance * unit)
+    if recoil > 0.15:
+        flash_radius = round((4 + recoil * 6) * unit)
+        flash = _make_glow((255, 215, 92), max(2, flash_radius), round(220 * recoil))
+        screen.blit(
+            flash,
+            flash.get_rect(center=(round(muzzle_position.x), round(muzzle_position.y))),
+        )
+        draw_aa_circle(
+            screen, (255, 249, 186),
+            (round(muzzle_position.x), round(muzzle_position.y)),
+            max(1, flash_radius // 3),
+        )
 
-    # --- 7. UI Игрока (Имя и HP) ---
-    # В ROUNDS UI минималистичен, рисуем просто текст над головой
+    hurt = max(0.0, min(1.0, 1.0 - (now - hurt_at) / 0.28)) if hurt_at else 0.0
+    eye_radius = max(2, round((2 + recoil * 1.5 + hurt * 2) * unit))
+    _draw_player_face(
+        screen, cx, cy, color, aim_dir, eyes_style, mouth_style, hurt,
+        eye_radius, unit, now, player_id,
+    )
+
+    if not show_hud:
+        return
+
     name_surface = _cached_text(font, name, (220, 220, 230))
-    screen.blit(name_surface, name_surface.get_rect(midbottom=(cx, body_rect.top - 10)))
-    
-    # Тонкая полоска HP
-    bar_width, bar_height = 30, 3
-    bar_x, bar_y = cx - bar_width // 2, body_rect.top - 5
+    segment_width, segment_height, segment_gap = (
+        round(8 * unit), max(2, round(3 * unit)), round(2 * unit),
+    )
+    segments_width = MAGAZINE_SIZE * segment_width + (MAGAZINE_SIZE - 1) * segment_gap
+    bar_width, bar_height = round(34 * unit), max(3, round(4 * unit))
+    bar_x = cx - bar_width // 2
+    bar_y = body_rect.top - round(8 * unit)
+    ammo_y = bar_y - segment_height - round(4 * unit)
+    name_rect = name_surface.get_rect(midbottom=(cx, ammo_y - round(3 * unit)))
+    label_width = max(segments_width, bar_width, name_rect.width) + round(8 * unit)
+    label_top = name_rect.top - round(2 * unit)
+    label_height = bar_y + bar_height - label_top + round(2 * unit)
+    label_surface = pygame.Surface(
+        (label_width, label_height), pygame.SRCALPHA,
+    )
+    pygame.draw.rect(
+        label_surface, (8, 13, 28, 175),
+        label_surface.get_rect(), border_radius=max(3, round(4 * unit)),
+    )
+    pygame.draw.rect(
+        label_surface, (*color, 95),
+        label_surface.get_rect(), width=max(1, round(unit)),
+        border_radius=max(3, round(4 * unit)),
+    )
+    screen.blit(
+        label_surface,
+        (cx - label_width // 2, label_top),
+    )
+    screen.blit(name_surface, name_rect)
+
     reload_progress = (
         1 - reload_time / reload_duration
         if reloading and reload_duration > 0 else 0.0
     )
-    segment_width, segment_height, segment_gap = 8, 3, 2
-    segments_width = MAGAZINE_SIZE * segment_width + (MAGAZINE_SIZE - 1) * segment_gap
     segments_x = cx - segments_width // 2
     for index in range(MAGAZINE_SIZE):
         segment = pygame.Rect(
             segments_x + index * (segment_width + segment_gap),
-            bar_y - segment_height - 2,
+            ammo_y,
             segment_width,
             segment_height,
         )
-        pygame.draw.rect(screen, (19, 30, 43), segment)
+        pygame.draw.rect(screen, (19, 30, 43), segment, border_radius=max(1, segment_height // 2))
         fill = (
             reload_progress * MAGAZINE_SIZE - index
             if reloading else ammo - index
@@ -456,23 +820,180 @@ def draw_player(screen, x, y, color, facing, name, hp, alive, font,
             pygame.draw.rect(
                 screen, (231, 255, 249),
                 (segment.x, segment.y, fill_width, segment.height),
+                border_radius=max(1, segment.height // 2),
             )
-    pygame.draw.rect(screen, (15, 21, 34), (bar_x, bar_y, bar_width, bar_height))
+    pygame.draw.rect(
+        screen, (15, 21, 34), (bar_x, bar_y, bar_width, bar_height),
+        border_radius=max(1, bar_height // 2),
+    )
     hp_ratio = max(0.0, min(1.0, hp / max_hp))
     if hp_ratio:
-        hp_color = color # Полоска HP того же цвета, что и игрок
-        pygame.draw.rect(screen, hp_color, (bar_x, bar_y, round(bar_width * hp_ratio), bar_height))
+        hp_color = color
+        pygame.draw.rect(
+            screen, hp_color,
+            (bar_x, bar_y, round(bar_width * hp_ratio), bar_height),
+            border_radius=max(1, bar_height // 2),
+        )
 
 
-def draw_projectile(screen, x, y, color):
-    """Снаряд в стиле ROUNDS: яркая точка со свечением."""
+def draw_projectile(screen, x, y, color, vx=0.0, vy=0.0):
+    """Draw a glowing energy bolt with a short motion trail."""
     ix, iy = int(x), int(y)
+    length = math.hypot(vx, vy)
+    if length > 1:
+        trail_length = min(24, max(9, length * 0.035))
+        tail = (ix - vx / length * trail_length, iy - vy / length * trail_length)
+        dim_color = tuple(channel // 3 for channel in color)
+        draw_aa_line(screen, dim_color, tail, (ix, iy), 7)
+        draw_aa_line(
+            screen, tuple(channel * 3 // 4 for channel in color),
+            tail, (ix, iy), 3,
+        )
     glow = _make_glow(tuple(color), PROJECTILE_RADIUS, 255)
     screen.blit(glow, glow.get_rect(center=(ix, iy)))
     
     # Ядро снаряда
-    pygame.draw.circle(screen, (255, 255, 255), (ix, iy), PROJECTILE_RADIUS - 2)
-    pygame.draw.circle(screen, color, (ix, iy), PROJECTILE_RADIUS - 1, 2)
+    draw_aa_circle(screen, (255, 255, 255), (ix, iy), PROJECTILE_RADIUS - 2)
+    draw_aa_circle(screen, color, (ix, iy), PROJECTILE_RADIUS - 1, 2)
+
+
+def draw_upgrade_art(surface, rect, upgrade_id, color):
+    """Paint a compact, effect-specific neon illustration for an upgrade card."""
+    x, y = rect.center
+    left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+    width, height = rect.size
+    muted = (70, 91, 129)
+    pale = (227, 250, 255)
+    pygame.draw.rect(surface, (9, 14, 34), rect, border_radius=10)
+    pygame.draw.rect(surface, (35, 49, 83), rect, 1, border_radius=10)
+    halo = pygame.Surface(rect.size, pygame.SRCALPHA)
+    for radius, alpha in ((38, 8), (28, 10), (18, 14)):
+        pygame.draw.circle(halo, (*color, alpha), (width // 2, height // 2), radius)
+    surface.blit(halo, rect.topleft)
+    for grid_y in range(top + 10, bottom - 8, 14):
+        draw_aa_line(surface, (22, 32, 59), (left + 10, grid_y), (right - 10, grid_y))
+    for corner_x in (left + 7, right - 7):
+        for corner_y in (top + 7, bottom - 7):
+            pygame.draw.circle(surface, color, (corner_x, corner_y), 2)
+    draw_aa_line(
+        surface, tuple(channel // 2 for channel in color),
+        (left + 10, bottom - 8), (right - 10, bottom - 8),
+    )
+
+    def bullet(center, radius=7, direction=(1, 0)):
+        bx, by = center
+        dx, dy = direction
+        length = math.hypot(dx, dy) or 1
+        tail = (round(bx - dx / length * radius * 2), round(by - dy / length * radius * 2))
+        draw_aa_line(surface, muted, tail, center, max(2, radius // 2))
+        draw_aa_circle(surface, color, center, radius)
+        draw_aa_circle(surface, pale, center, max(1, radius // 3))
+
+    def shield(center, scale=1):
+        sx, sy = center
+        points = [
+            (sx, sy - 30 * scale), (sx + 24 * scale, sy - 20 * scale),
+            (sx + 20 * scale, sy + 8 * scale), (sx, sy + 29 * scale),
+            (sx - 20 * scale, sy + 8 * scale), (sx - 24 * scale, sy - 20 * scale),
+        ]
+        pygame.gfxdraw.aapolygon(surface, points, color)
+        inner = [(sx, sy - 20 * scale), (sx + 15 * scale, sy - 13 * scale),
+                 (sx + 12 * scale, sy + 6 * scale), (sx, sy + 20 * scale),
+                 (sx - 12 * scale, sy + 6 * scale), (sx - 15 * scale, sy - 13 * scale)]
+        pygame.gfxdraw.filled_polygon(surface, inner, (26, 38, 68))
+        pygame.gfxdraw.aapolygon(surface, inner, pale)
+
+    def trajectory(points):
+        for start, end in zip(points, points[1:]):
+            draw_aa_line(surface, muted, start, end, 2)
+        for point in points[1:-1]:
+            draw_aa_circle(surface, color, point, 3)
+        if points:
+            bullet(points[-1], 6)
+
+    if upgrade_id in {"power_shot", "fast_shot", "acceleration", "stable_shot"}:
+        speed = 2 if upgrade_id in {"fast_shot", "acceleration"} else 1
+        barrel_y = y + (12 if upgrade_id == "stable_shot" else 0)
+        draw_aa_line(surface, (35, 48, 76), (x - 61, barrel_y), (x - 14, barrel_y), 16)
+        draw_aa_line(surface, color, (x - 52, barrel_y), (x - 16, barrel_y), 4)
+        bullet((x + 25, barrel_y), 13 if upgrade_id == "power_shot" else 8,
+               direction=(speed, 0))
+        for offset in range(3):
+            draw_aa_line(surface, muted, (x + 3 + offset * 5, barrel_y - 19 - offset * 7),
+                         (x + 17 + offset * 5, barrel_y - 19 - offset * 7), 2)
+        if upgrade_id == "stable_shot":
+            shield((x, y + 33), 0.55)
+    elif upgrade_id in {"armor", "tank"}:
+        shield((x, y), 1.0 if upgrade_id == "armor" else 1.18)
+        if upgrade_id == "tank":
+            for dx in (-33, 33):
+                draw_aa_line(surface, color, (x + dx, y + 18), (x + dx, y - 18), 4)
+    elif upgrade_id == "double_jump":
+        draw_aa_line(surface, muted, (left + 28, bottom - 20), (right - 28, bottom - 20), 2)
+        draw_aa_line(surface, color, (x - 37, y + 21), (x - 21, y - 10), 3)
+        draw_aa_line(surface, color, (x - 21, y - 10), (x - 4, y - 24), 3)
+        draw_aa_line(surface, (110, 159, 220), (x + 6, y + 22), (x + 20, y - 2), 2)
+        draw_aa_line(surface, (110, 159, 220), (x + 20, y - 2), (x + 38, y - 18), 2)
+        draw_aa_circle(surface, pale, (x - 5, y - 31), 5)
+        draw_aa_circle(surface, color, (x + 34, y - 23), 5)
+        draw_aa_line(surface, pale, (x + 28, y - 29), (x + 34, y - 23), 2)
+        draw_aa_line(surface, pale, (x + 40, y - 29), (x + 34, y - 23), 2)
+    elif upgrade_id == "large_health":
+        heart = []
+        for step in range(48):
+            angle = math.tau * step / 48
+            heart_x = 16 * math.sin(angle) ** 3
+            heart_y = (
+                13 * math.cos(angle) - 5 * math.cos(2 * angle)
+                - 2 * math.cos(3 * angle) - math.cos(4 * angle)
+            )
+            heart.append((round(x + heart_x * 1.55), round(y - heart_y * 1.35)))
+        pygame.gfxdraw.filled_polygon(surface, heart, color)
+        pygame.gfxdraw.aapolygon(surface, heart, pale)
+        draw_aa_line(surface, pale, (x, y - 10), (x, y + 15), 2)
+        draw_aa_line(surface, pale, (x - 12, y + 2), (x + 12, y + 2), 2)
+    elif upgrade_id == "reload":
+        draw_aa_line(surface, muted, (x - 27, y), (x + 27, y), 12)
+        for dx in (-17, 0, 17):
+            pygame.draw.rect(surface, color, (x + dx - 4, y - 12, 8, 23), border_radius=3)
+        pygame.draw.arc(surface, pale, pygame.Rect(x - 43, y - 39, 86, 78),
+                        math.pi * 0.12, math.pi * 1.88, 2)
+        draw_aa_line(surface, pale, (x + 34, y - 31), (x + 43, y - 29), 3)
+        draw_aa_line(surface, pale, (x + 34, y - 31), (x + 38, y - 40), 3)
+    elif upgrade_id == "poison":
+        pygame.draw.rect(surface, (35, 48, 74), (x - 7, y - 35, 14, 12), border_radius=2)
+        pygame.draw.rect(surface, (35, 48, 74), (x - 14, y - 23, 28, 48), border_radius=7)
+        pygame.draw.rect(surface, color, (x - 10, y + 2, 20, 18), border_radius=5)
+        pygame.draw.rect(surface, pale, (x - 4, y - 14, 8, 3), border_radius=1)
+        draw_aa_circle(surface, color, (x + 25, y - 23), 3)
+        draw_aa_circle(surface, color, (x - 25, y + 20), 3)
+    elif upgrade_id in {"timed_detonation", "explosive_bullets"}:
+        draw_aa_circle(surface, (39, 51, 78), (x, y + 5), 18)
+        draw_aa_circle(surface, color, (x, y + 5), 13, 3)
+        fuse_end = (x + 18, y - 20)
+        draw_aa_line(surface, pale, (x + 8, y - 9), fuse_end, 3)
+        for dx, dy in ((0, -1), (1, 0), (0, 1), (-1, 0)):
+            draw_aa_line(surface, GOLD, fuse_end,
+                         (fuse_end[0] + dx * 12, fuse_end[1] + dy * 12), 2)
+        if upgrade_id == "explosive_bullets":
+            for angle in range(0, 360, 45):
+                dx, dy = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+                draw_aa_line(surface, muted, (x + dx * 25, y + 5 + dy * 25),
+                             (x + dx * 38, y + 5 + dy * 38), 2)
+    elif upgrade_id in {"ricochet", "barrage_bounce", "trickster"}:
+        bounce_count = {"ricochet": 2, "barrage_bounce": 4, "trickster": 3}[upgrade_id]
+        floor_y = bottom - 19
+        draw_aa_line(surface, muted, (left + 25, floor_y), (right - 25, floor_y), 3)
+        points = []
+        for bounce in range(bounce_count + 1):
+            px = left + 30 + bounce * (width - 60) // bounce_count
+            py = y - 23 if bounce % 2 == 0 else y + 12
+            points.append((px, py))
+        trajectory(points)
+        if upgrade_id == "trickster":
+            draw_aa_circle(surface, GOLD, points[-1], 13, 2)
+    else:
+        bullet((x, y), 10)
 
 
 # --- ОСНОВНОЙ ЦИКЛ ---
@@ -481,13 +1002,16 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                eyes_style=0, mouth_style=0, weapon_style=0):
     server_addr = (host, port)
     pygame.init()
-    screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    ensure_fullscreen()
     pygame.display.set_caption(f"Shuffling — {name}")
     pygame.mouse.set_visible(False)
     clock = pygame.time.Clock()
-    font = pygame.font.SysFont("arial", 18)
-    card_font = pygame.font.SysFont("arial", 16)
-    title_font = pygame.font.SysFont("arial", 30, bold=True)
+    screen = create_canvas()
+    scene = pygame.Surface((WIDTH, HEIGHT)).convert()
+    font = pygame.font.SysFont("segoe ui", 18)
+    card_font = pygame.font.SysFont("segoe ui", 16)
+    card_title_font = pygame.font.SysFont("segoe ui", 21, bold=True)
+    title_font = pygame.font.SysFont("segoe ui", 30, bold=True)
     current_map = get_map("classic")
     platforms = current_map.platforms
     selected_color = tuple(color or NET_COLORS[0])
@@ -502,10 +1026,16 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
     players = {}
     projectiles = {}
     last_shot_time = 0.0
+    last_shot_position = None
     next_join_time = 0.0
     last_state_time = time.monotonic()
     phase = "connecting"
     particles = ParticleSystem()
+    player_trail_times = {}
+    shake_until = 0.0
+    shake_duration = 0.0
+    shake_strength = 0.0
+    camera_offset = (0, 0)
     frame_dt = 1.0 / FPS
     winner_id = None
     match_winner_id = None
@@ -525,7 +1055,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
         for index in range(len(NET_COLORS))
     ]
     card_rects = [
-        pygame.Rect(WIDTH // 2 - 445 + index * 300, HEIGHT // 2 - 95, 280, 190)
+        pygame.Rect(WIDTH // 2 - 445 + index * 300, HEIGHT // 2 - 230, 280, 460)
         for index in range(3)
     ]
     error_message = None
@@ -535,6 +1065,15 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
         while running:
             frame_dt = min(clock.tick(FPS) / 1000.0, 0.05)
             now = time.monotonic()
+            if now < shake_until:
+                remaining = (shake_until - now) / max(0.001, shake_duration)
+                magnitude = shake_strength * max(0.0, min(1.0, remaining))
+                camera_offset = (
+                    round(random.uniform(-magnitude, magnitude)),
+                    round(random.uniform(-magnitude, magnitude)),
+                )
+            else:
+                camera_offset = (0, 0)
             if my_id is None:
                 if now >= next_join_time:
                     try:
@@ -558,12 +1097,13 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     running = False
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     if phase == "waiting":
-                        if my_id == host_id and len(players) >= 2 and lobby_start_rect.collidepoint(event.pos):
+                        mouse_position = to_canvas_position(event.pos)
+                        if my_id == host_id and len(players) >= 2 and lobby_start_rect.collidepoint(mouse_position):
                             start_requested = True
                             last_start_sent = 0.0
                         elif my_id is not None:
                             for index, rect in enumerate(lobby_swatches):
-                                if rect.collidepoint(event.pos):
+                                if rect.collidepoint(mouse_position):
                                     selected_color = NET_COLORS[index]
                                     try:
                                         sock.sendto(json.dumps({
@@ -581,7 +1121,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     elif (phase == "draft" and not upgrade_selected
                             and pending_upgrade is None):
                         for index, rect in enumerate(card_rects[:len(upgrade_choices)]):
-                            if rect.collidepoint(event.pos):
+                            if rect.collidepoint(mouse_position):
                                 pending_upgrade = upgrade_choices[index]["id"]
                                 break
                     elif (phase == "playing" and my_id in players
@@ -593,7 +1133,9 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                         me = players.get(my_id)
                         if me is not None and me.alive:
                             px, py = me.render_pos(now)
-                            mx, my = pygame.mouse.get_pos()
+                            mouse_x, mouse_y = mouse_canvas_position()
+                            mx = mouse_x - camera_offset[0]
+                            my = mouse_y - camera_offset[1]
                             dx, dy = mx - px, my - py
                             length = math.hypot(dx, dy)
                             if length > 1e-6:
@@ -603,6 +1145,10 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                                         "dx": dx / length, "dy": dy / length,
                                     }).encode("utf-8"), server_addr)
                                     last_shot_time = now
+                                    last_shot_position = (round(px), round(py))
+                                    shake_strength = 2.0
+                                    shake_duration = 0.09
+                                    shake_until = now + shake_duration
                                 except OSError as error:
                                     print(f"[CLIENT] shoot send error: {error}")
                 elif (event.type == pygame.KEYDOWN and phase == "draft"
@@ -635,7 +1181,9 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
             me = players.get(my_id)
             if me is not None:
                 px, _ = me.render_pos(now)
-                facing = 1 if pygame.mouse.get_pos()[0] >= px else -1
+                facing = (
+                    1 if mouse_canvas_position()[0] - camera_offset[0] >= px else -1
+                )
             if my_id is not None:
                 try:
                     sock.sendto(json.dumps({
@@ -750,7 +1298,12 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                             else:
                                 if (phase == previous_phase == "playing"
                                         and remote.alive and hp < remote.hp):
-                                    particles.burst(x, y, color, count=14, speed=210, size=6)
+                                    particles.impact(x, y, color)
+                                    remote.hurt_at = now
+                                    if player_id == my_id:
+                                        shake_strength = 6.0
+                                        shake_duration = 0.24
+                                        shake_until = now + shake_duration
                                 remote.push_snapshot(
                                     x, y, color, facing, on_ground, now,
                                     player_name, hp, alive, score, upgrades,
@@ -805,10 +1358,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                                         count, speed, size = 14, 170, 6
                                     else:
                                         count, speed, size = 7, 130, 4
-                                    particles.burst(
-                                        x, y, projectile.color,
-                                        count=count, speed=speed, size=size,
-                                    )
+                                    particles.impact(x, y, projectile.color)
                                 del projectiles[projectile_id]
                         last_state_time = now
                         if phase != previous_phase:
@@ -818,18 +1368,37 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     except (KeyError, TypeError, ValueError, OverflowError) as error:
                         print(f"[CLIENT] invalid state packet: {error}")
 
-            draw_arena_background(screen)
+            screen.fill((5, 4, 18))
+            draw_arcade_backdrop(
+                scene, now, animate=False,
+            )
             draw_platforms(
-                screen, platforms, current_map.platform_color,
+                scene, platforms, current_map.platform_color,
                 current_map.platform_top_color,
             )
+            draw_dynamic_lighting(
+                scene, players, projectiles, now, last_shot_time,
+                shot_position=last_shot_position,
+            )
+            draw_platform_reflections(scene, platforms, players, projectiles, now)
             for player_id, remote in players.items():
                 x, y = remote.render_pos(now)
+                if remote.alive and (abs(remote.vx) > 25 or not remote.on_ground):
+                    if now - player_trail_times.get(player_id, 0.0) >= 0.065:
+                        trail_x = x - (10 if remote.vx > 0 else -10)
+                        particles.burst(
+                            trail_x, y + 12, remote.color,
+                            count=2, speed=38, size=2.5,
+                        )
+                        player_trail_times[player_id] = now
                 draw_player(
-                    screen, x, y, remote.color, remote.facing,
+                    scene, x, y, remote.color, remote.facing,
                     remote.name, remote.hp, remote.alive, font,
                     now, remote.vx, remote.vy, remote.on_ground, player_id,
-                    aim_target=pygame.mouse.get_pos() if player_id == my_id else None,
+                    aim_target=(
+                        mouse_canvas_position()[0] - camera_offset[0],
+                        mouse_canvas_position()[1] - camera_offset[1],
+                    ) if player_id == my_id else None,
                     recoil=max(0.0, 1.0 - (now - last_shot_time) / 0.12)
                     if player_id == my_id else 0.0,
                     landed_at=remote.landed_at,
@@ -841,108 +1410,106 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     eyes_style=remote.eyes_style,
                     mouth_style=remote.mouth_style,
                     weapon_style=remote.weapon_style,
+                    hurt_at=remote.hurt_at,
+                    render_scale=1.25,
                 )
             for projectile in projectiles.values():
                 x, y = projectile.render_pos(now)
-                draw_projectile(screen, x, y, projectile.color)
-            particles.update_and_draw(screen, frame_dt)
+                draw_projectile(scene, x, y, projectile.color, projectile.vx, projectile.vy)
+            particles.update_and_draw(scene, frame_dt)
+            screen.blit(scene, camera_offset)
+            draw_ambient_grain(screen, now)
 
             # Отрисовка UI (упрощенная)
             if players and phase != "waiting":
                 draw_round_scoreboard(screen, players)
-            status_text = {
-                "connecting": "Подключение...",
-                "waiting": "Ожидание второго игрока...",
-                "round_over": "Раунд окончен",
-                "draft": "Выбор улучшения",
-                "match_over": "Матч окончен",
-            }.get(phase)
-            
             if phase == "draft":
                 local_player = players.get(my_id)
-                if local_player is not None and winner_id == my_id:
-                    status_text = "Раунд выигран — соперники выбирают улучшения"
-                elif upgrade_selected:
-                    status_text = "Улучшение выбрано — ожидайте следующий раунд"
-                elif not upgrade_choices:
-                    status_text = "Соперники выбирают улучшения"
-                else:
-                    status_text = "Проигрыш раунда: выберите улучшение"
-                    
-            if status_text and phase != "draft":
-                if winner_id in players:
-                    status_text += f": победил {players[winner_id].name}"
-                if phase != "match_over":
-                    banner = font.render(status_text, True, (235, 250, 255))
-                    banner_rect = banner.get_rect(center=(WIDTH // 2, HEIGHT // 2))
-                    panel_rect = banner_rect.inflate(44, 28)
-                    draw_panel(screen, panel_rect, fill=(10, 18, 32), border=(255, 111, 105))
-                    screen.blit(banner, banner_rect)
-                    
-            if phase == "draft":
-                local_player = players.get(my_id)
-                if local_player is not None and winner_id == my_id:
-                    banner = font.render(status_text, True, (255, 230, 120))
-                    screen.blit(banner, banner.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
-                elif upgrade_selected or not upgrade_choices:
-                    banner = font.render(status_text, True, (255, 230, 120))
-                    screen.blit(banner, banner.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
-                else:
+                if (local_player is not None and winner_id != my_id
+                        and not upgrade_selected and upgrade_choices):
                     for index, card in enumerate(upgrade_choices[:3]):
                         rect = card_rects[index]
                         rarity_colors = {
-                            "Обычная": (85, 210, 218),
-                            "Необычная": (132, 238, 157),
-                            "Редкая": (205, 139, 255),
+                            "Обычная": CYAN,
+                            "Необычная": CORAL,
+                            "Редкая": GOLD,
                         }
                         rarity = card["rarity"]
                         border_color = rarity_colors[rarity]
                         draw_panel(screen, rect, fill=(11, 20, 35), border=border_color, radius=14)
-                        pygame.draw.line(
-                            screen, border_color, (rect.x + 15, rect.bottom - 8),
-                            (rect.right - 15, rect.bottom - 8), 2,
+                        draw_aa_line(
+                            screen, border_color, (rect.x + 15, rect.bottom - 12),
+                            (rect.right - 15, rect.bottom - 12), 2,
                         )
-                        title = font.render(
-                            f"{index + 1:02d}  {card['name']}", True, (242, 247, 255),
+                        title = card_title_font.render(
+                            f"{index + 1:02d} / {card['name']}",
+                            True, (242, 247, 255),
                         )
+                        if title.get_width() > rect.width - 32:
+                            title = pygame.transform.smoothscale(
+                                title, (rect.width - 32, title.get_height()),
+                            )
                         rarity_label = card_font.render(
-                            f"◆ {rarity.upper()}", True, rarity_colors[rarity],
+                            rarity.upper(), True, rarity_colors[rarity],
                         )
                         description_lines = _wrap_text(
-                            card_font, card["description"], rect.width - 28,
+                            card_font, card["description"], rect.width - 32,
                         )
                         stats_lines = _wrap_text(
-                            card_font, card.get("stats", ""), rect.width - 28,
+                            card_font, card.get("stats", ""), rect.width - 32,
                         )
                         level_text = font.render(
                             f"Уровень {card['level']} → {card['level'] + 1}",
                             True, (104, 224, 226),
                         )
-                        screen.blit(title, (rect.x + 14, rect.y + 16))
-                        screen.blit(rarity_label, (rect.x + 14, rect.y + 48))
-                        for line_index, line in enumerate(description_lines[:2]):
+                        screen.blit(title, (rect.x + 16, rect.y + 16))
+                        screen.blit(
+                            rarity_label,
+                            (rect.x + 16, rect.y + 43),
+                        )
+                        draw_upgrade_art(
+                            screen,
+                            pygame.Rect(rect.x + 16, rect.y + 68, rect.width - 32, 112),
+                            card["id"],
+                            border_color,
+                        )
+                        draw_aa_line(
+                            screen, (49, 69, 102),
+                            (rect.x + 16, rect.y + 194),
+                            (rect.right - 16, rect.y + 194),
+                        )
+                        for line_index, line in enumerate(description_lines[:3]):
                             screen.blit(
                                 card_font.render(line, True, (194, 207, 225)),
-                                (rect.x + 14, rect.y + 74 + line_index * 20),
+                                (rect.x + 16, rect.y + 207 + line_index * 20),
                             )
-                        for line_index, line in enumerate(stats_lines[:2]):
+                        stats_top = rect.y + 278
+                        for line_index, line in enumerate(stats_lines[:3]):
                             screen.blit(
                                 card_font.render(line, True, (143, 166, 194)),
-                                (rect.x + 14, rect.y + 120 + line_index * 20),
+                                (rect.x + 16, stats_top + line_index * 20),
                             )
-                        screen.blit(level_text, (rect.x + 14, rect.y + 162))
-                    prompt = font.render(status_text + " · клик или клавиши 1–3",
-                                         True, (143, 245, 235))
-                    screen.blit(prompt, prompt.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 125)))
-                    
-            if phase == "match_over":
-                champ = players.get(match_winner_id)
-                if champ is not None:
-                    banner = font.render(
-                        f"Матч выиграл {champ.name}!", True, (255, 230, 120),
-                    )
-                    screen.blit(banner, banner.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
-                    
+                        screen.blit(level_text, (rect.x + 16, rect.bottom - 42))
+
+            if phase == "match_over" or (
+                    phase == "round_over" and winner_id is not None):
+                champion_id = match_winner_id if phase == "match_over" else winner_id
+                champion = players.get(champion_id)
+                draw_result_icon(
+                    screen, (WIDTH // 2, HEIGHT // 2),
+                    champion.color if champion is not None else GOLD, "trophy",
+                )
+            elif phase == "draft" and my_id == winner_id:
+                local_player = players.get(my_id)
+                draw_result_icon(
+                    screen, (WIDTH // 2, HEIGHT // 2),
+                    local_player.color if local_player is not None else GOLD, "trophy",
+                )
+            elif phase == "draft" and upgrade_selected:
+                draw_result_icon(
+                    screen, (WIDTH // 2, HEIGHT // 2), CYAN, "check",
+                )
+
             if phase == "waiting":
                 draw_panel(screen, lobby_panel, fill=(10, 17, 31), border=(68, 232, 231), radius=20)
                 lobby_title = title_font.render("АРЕНА · ЛОББИ", True, (235, 250, 255))
@@ -961,9 +1528,9 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     row_rect = pygame.Rect(lobby_panel.x + 42, row_y, 576, 44)
                     pygame.draw.rect(screen, (14, 26, 43), row_rect, border_radius=10)
                     pygame.draw.rect(screen, (39, 76, 98), row_rect, 1, border_radius=10)
-                    pygame.draw.circle(screen, remote.color, (row_rect.x + 31, row_rect.centery), 13)
-                    pygame.draw.circle(screen, (255, 255, 255),
-                                       (row_rect.x + 31, row_rect.centery), 16, 2)
+                    draw_aa_circle(screen, remote.color, (row_rect.x + 31, row_rect.centery), 13)
+                    draw_aa_circle(screen, (255, 255, 255),
+                                   (row_rect.x + 31, row_rect.centery), 16, 2)
                     player_label = font.render(remote.name, True, (235, 244, 252))
                     screen.blit(player_label, (row_rect.x + 62, row_rect.y + 15))
                     role = "ХОСТ" if remote.pid == host_id else "ИГРОК"
@@ -985,18 +1552,15 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                 }
                 for index, rect in enumerate(lobby_swatches):
                     palette_color = NET_COLORS[index]
-                    pygame.draw.circle(screen, palette_color, rect.center, 19)
                     is_selected = palette_color == selected_color
                     is_taken = palette_color in other_colors
-                    pygame.draw.circle(
-                        screen,
-                        (255, 255, 255) if is_selected else (26, 30, 47),
-                        rect.center, 21, 3 if is_selected else 2,
+                    draw_color_orb(
+                        screen, rect.center, palette_color, 19, selected=is_selected,
                     )
                     if is_taken:
-                        pygame.draw.line(screen, (40, 35, 47),
-                                         (rect.left + 8, rect.bottom - 8),
-                                         (rect.right - 8, rect.top + 8), 4)
+                        draw_aa_line(screen, (40, 35, 47),
+                                     (rect.left + 8, rect.bottom - 8),
+                                     (rect.right - 8, rect.top + 8), 4)
                 if my_id == host_id:
                     button_color = (28, 135, 132) if len(players) >= 2 else (43, 55, 72)
                     pygame.draw.rect(screen, button_color, lobby_start_rect, border_radius=10)
@@ -1028,10 +1592,11 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                 error = font.render(error_message, True, (255, 100, 100))
                 screen.blit(error, error.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 40)))
                 
+            draw_bottom_scrim(screen)
             if my_id is not None:
-                draw_crosshair(screen, pygame.mouse.get_pos())
+                draw_crosshair(screen, mouse_canvas_position())
                 
-            pygame.display.flip()
+            present(screen)
     finally:
         if my_id is not None:
             try:
@@ -1057,7 +1622,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
             screen.blit(message, message.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 15)))
             hint = font.render("Нажмите любую клавишу для возврата", True, (220, 220, 220))
             screen.blit(hint, hint.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 25)))
-            pygame.display.flip()
+            present(screen)
             clock.tick(FPS)
     return "__quit__" if quit_requested else error_message
 
