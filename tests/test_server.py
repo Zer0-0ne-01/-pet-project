@@ -5,12 +5,13 @@ from server.server import GameServer, step_player
 from shared.config import MATCH_WINS, NET_COLORS, ROUND_END_DELAY
 from shared.level import MAPS, Platform
 from shared.protocol import (
-    MSG_JOIN, MSG_PROFILE, MSG_REJECT, MSG_SHOOT, MSG_START, MSG_UPGRADE,
+    MSG_INPUT, MSG_JOIN, MSG_PROFILE, MSG_REJECT, MSG_SHOOT, MSG_START, MSG_UPGRADE,
     MSG_WELCOME,
 )
 from shared.upgrades import (
-    RARITY_WEIGHTS, get_max_health, get_projectile_speed,
-    get_reload_duration, get_shoot_cooldown, get_upgrade_choices,
+    RARITY_WEIGHTS, get_block_cooldown, get_block_duration,
+    get_block_pulse_radius, get_max_health, get_projectile_speed,
+    get_reload_duration, get_shoot_cooldown, get_upgrade_choices, UPGRADES,
 )
 
 
@@ -183,6 +184,118 @@ class GameServerTests(unittest.TestCase):
         self.assertEqual(target["hp"], 75)
         self.assertGreater(target["knockback_timer"], 0)
 
+    def test_block_prevents_projectile_damage_and_has_cooldown(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        owner = self.game.players[1]
+        defender = self.game.players[2]
+        owner.update(x=300.0, y=400.0, vy=0.0)
+        defender.update(x=400.0, y=400.0, vy=0.0)
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": -1},
+            self.addresses[1],
+            10.3,
+        )
+        self.assertGreater(defender["block_timer"], 0)
+        self.assertGreater(defender["block_cooldown"], 0)
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.3,
+        )
+
+        for step in range(1, 7):
+            self.game.tick(10.3 + step / 30, 1 / 30)
+
+        self.assertEqual(defender["hp"], 100)
+        self.assertFalse(self.game.projectiles)
+        self.assertFalse(self.game.state_message()["players"][1]["block_ready"])
+
+    def test_block_only_covers_the_facing_direction(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        attacker = self.game.players[1]
+        defender = self.game.players[2]
+        attacker.update(x=300.0, y=400.0, vy=0.0)
+        defender.update(x=400.0, y=400.0, vy=0.0)
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": 1},
+            self.addresses[1],
+            10.3,
+        )
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.3,
+        )
+        for step in range(1, 6):
+            self.game.tick(10.3 + step / 30, 1 / 30)
+        self.assertEqual(defender["hp"], 75)
+
+    def test_reflective_block_returns_projectile_to_shooter(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        owner = self.game.players[1]
+        defender = self.game.players[2]
+        owner.update(x=300.0, y=400.0, vy=0.0)
+        defender.update(
+            x=400.0, y=400.0, vy=0.0,
+            upgrades={"reflective_block": 1},
+        )
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": -1},
+            self.addresses[1],
+            10.3,
+        )
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.3,
+        )
+
+        for step in range(1, 6):
+            self.game.tick(10.3 + step / 30, 1 / 30)
+
+        self.assertEqual(defender["hp"], 100)
+        self.assertEqual(len(self.game.projectiles), 1)
+        reflected = next(iter(self.game.projectiles.values()))
+        self.assertEqual(reflected["owner"], 2)
+        self.assertLess(reflected["vx"], 0)
+        self.assertEqual(reflected["effect"], "reflected")
+
+    def test_repulse_block_pushes_nearby_opponents(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.join(2, "Carol")
+        self.start_match()
+        self.game.players[1].update(x=350.0, y=400.0, vy=0.0)
+        blocker = self.game.players[2]
+        blocker.update(
+            x=400.0, y=400.0, vy=0.0,
+            upgrades={"repulse_block": 1},
+        )
+        nearby = self.game.players[3]
+        nearby.update(x=420.0, y=400.0, vy=0.0)
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": -1},
+            self.addresses[1],
+            10.3,
+        )
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.3,
+        )
+
+        for step in range(1, 3):
+            self.game.tick(10.3 + step / 30, 1 / 30)
+
+        self.assertGreater(nearby["knockback_timer"], 0)
+        self.assertGreater(nearby["knockback_x"], 0)
+
     def test_last_survivor_scores_and_next_round_resets_health(self):
         self.join(0, "Alice")
         self.join(1, "Bob")
@@ -292,6 +405,149 @@ class GameServerTests(unittest.TestCase):
         player["upgrades"] = {"large_health": 1}
         self.game._start_round()
         self.assertEqual(player["hp"], 180)
+
+    def test_block_upgrades_change_duration_cooldown_and_pulse_radius(self):
+        self.assertAlmostEqual(
+            get_block_duration({"reinforced_block": 2}), 0.56,
+        )
+        self.assertAlmostEqual(
+            get_block_cooldown({"quick_block": 2}), 2.0 * 0.78 ** 2,
+        )
+        self.assertEqual(get_block_pulse_radius({"repulse_block": 2}), 80.0)
+        self.assertAlmostEqual(get_block_cooldown({"echo_block": 1}), 2.25)
+        self.assertAlmostEqual(get_block_cooldown({"defender": 1}), 1.4)
+
+    def test_block_cards_from_catalog_are_available(self):
+        catalog_block_cards = {
+            "defender", "echo_block", "emp_block", "empower_block",
+            "resonance", "implosion", "supremacy", "radar_shot",
+            "shield_dash", "repulse_block", "silence", "static_field",
+            "update_block", "saw_block", "shields_up", "supernova",
+            "tactical_reload", "teleport_block",
+        }
+        self.assertTrue(catalog_block_cards.issubset(UPGRADES))
+
+    def test_block_activates_echo_tactical_reload_and_static_field(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        blocker = self.game.players[1]
+        blocker.update(
+            ammo=0, reload_timer=1.5, reload_duration=1.5,
+            upgrades={
+                "echo_block": 1,
+                "tactical_reload": 1,
+                "static_field": 1,
+            },
+        )
+
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": 1},
+            self.addresses[0],
+            10.3,
+        )
+
+        self.assertEqual(blocker["ammo"], 3)
+        self.assertEqual(blocker["reload_timer"], 0)
+        self.assertEqual(blocker["echo_blocks_left"], 1)
+        self.assertEqual(len(self.game.block_fields), 1)
+        self.game.tick(10.3 + 0.23, 0.23)
+        self.assertEqual(blocker["echo_blocks_left"], 0)
+        self.assertGreater(blocker["block_timer"], 0)
+
+    def test_block_silence_prevents_shooting_and_empower_buffs_next_shot(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        attacker = self.game.players[1]
+        defender = self.game.players[2]
+        attacker.update(x=300.0, y=400.0, vy=0.0)
+        defender.update(
+            x=400.0, y=400.0, vy=0.0,
+            upgrades={"silence": 1, "empower_block": 1},
+        )
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": -1},
+            self.addresses[1],
+            10.3,
+        )
+        self.assertGreater(attacker["silence_timer"], 0)
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.31,
+        )
+        self.assertFalse(self.game.projectiles)
+
+        attacker["silence_timer"] = 0
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.6,
+        )
+        projectile = next(iter(self.game.projectiles.values()))
+        self.assertEqual(projectile["damage_multiplier"], 1.0)
+        self.assertEqual(defender["empowered_shot"], 0.5)
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": -1.0, "dy": 0.0},
+            self.addresses[1], 10.6,
+        )
+        empowered = next(
+            shot for shot in self.game.projectiles.values()
+            if shot["owner"] == 2
+        )
+        self.assertEqual(empowered["damage_multiplier"], 1.5)
+
+    def test_emp_block_slows_projectiles_near_the_blocker(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        attacker = self.game.players[1]
+        defender = self.game.players[2]
+        attacker.update(x=300.0, y=400.0, vy=0.0)
+        defender.update(
+            x=400.0, y=400.0, vy=0.0,
+            upgrades={"emp_block": 1},
+        )
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.3,
+        )
+        projectile = next(iter(self.game.projectiles.values()))
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": -1},
+            self.addresses[1],
+            10.31,
+        )
+        self.assertAlmostEqual(projectile["vx"], 280.0)
+        self.assertGreater(projectile["slow_timer"], 0)
+
+    def test_block_hit_refreshes_cooldown_and_radar_fires(self):
+        self.join(0, "Alice")
+        self.join(1, "Bob")
+        self.start_match()
+        attacker = self.game.players[1]
+        defender = self.game.players[2]
+        attacker.update(
+            x=300.0, y=400.0, vy=0.0,
+            upgrades={"update_block": 1, "radar_shot": 1},
+        )
+        defender.update(x=400.0, y=400.0, vy=0.0)
+        self.game.handle_message(
+            self.sock,
+            {"type": MSG_INPUT, "dx": 0, "jump": False, "block": True, "facing": 1},
+            self.addresses[0],
+            10.3,
+        )
+        self.assertEqual(len(self.game.projectiles), 1)
+        self.game.handle_message(
+            self.sock, {"type": MSG_SHOOT, "dx": 1.0, "dy": 0.0},
+            self.addresses[0], 10.3,
+        )
+        for step in range(1, 6):
+            self.game.tick(10.3 + step / 30, 1 / 30)
+        self.assertLess(attacker["block_cooldown"], 2.0)
 
     def test_faster_projectile_upgrade_obeys_server_shoot_cooldown(self):
         self.join(0, "Alice")

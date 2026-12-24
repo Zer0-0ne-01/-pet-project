@@ -47,7 +47,8 @@ class RemotePlayer:
                  name="player", hp=100, alive=True, score=0, upgrades=None,
                  ammo=MAGAZINE_SIZE, reloading=False, reload_time=0.0,
                  reload_duration=0.0, eyes_style=0, mouth_style=0,
-                 weapon_style=0, round_streak=0, score_squares=0):
+                 weapon_style=0, round_streak=0, score_squares=0,
+                 block_active=False, block_ready=True):
         self.pid = pid
         self.color = color
         self.facing = facing
@@ -67,6 +68,8 @@ class RemotePlayer:
         self.weapon_style = weapon_style
         self.round_streak = round_streak
         self.score_squares = score_squares
+        self.block_active = block_active
+        self.block_ready = block_ready
         self.vx = 0.0
         self.vy = 0.0
         self.anim_phase = 0.0  # Фаза для анимации ходьбы
@@ -82,7 +85,7 @@ class RemotePlayer:
                       name, hp, alive, score, upgrades, vx, vy,
                       ammo, reloading, reload_time, reload_duration,
                       eyes_style, mouth_style, weapon_style, round_streak,
-                      score_squares):
+                      score_squares, block_active=False, block_ready=True):
         if on_ground and not self.on_ground:
             self.landed_at = now
         t = min(1.0, (now - self.snapshot_time) / SERVER_TICK_DT)
@@ -108,6 +111,8 @@ class RemotePlayer:
         self.weapon_style = weapon_style
         self.round_streak = round_streak
         self.score_squares = score_squares
+        self.block_active = block_active
+        self.block_ready = block_ready
         self.vx = vx
         self.vy = vy
 
@@ -607,7 +612,7 @@ def draw_player(screen, x, y, color, facing, name, hp, alive, font,
                 ammo=MAGAZINE_SIZE, reloading=False, reload_time=0.0,
                 reload_duration=0.0, eyes_style=0, mouth_style=0,
                 weapon_style=0, hurt_at=0.0, render_scale=1.0,
-                show_hud: bool = True):
+                show_hud: bool = True, blocking=False, block_ready=True):
     """Draw a unified neon drone with an integrated, aimed weapon module."""
     if not alive:
         return
@@ -764,6 +769,25 @@ def draw_player(screen, x, y, color, facing, name, hp, alive, font,
         eye_radius, unit, now, player_id,
     )
 
+    if blocking or show_hud:
+        shield_color = (92, 244, 255) if blocking else (
+            (110, 190, 210) if block_ready else (75, 88, 112)
+        )
+        shield_center = pygame.math.Vector2(cx, cy) + aim_dir * (25 * unit)
+        shield_side = pygame.math.Vector2(-aim_dir.y, aim_dir.x)
+        shield_points = [
+            shield_center + aim_dir * (11 * unit),
+            shield_center + aim_dir * (4 * unit) + shield_side * (14 * unit),
+            shield_center - aim_dir * (8 * unit) + shield_side * (12 * unit),
+            shield_center - aim_dir * (13 * unit),
+            shield_center - aim_dir * (8 * unit) - shield_side * (12 * unit),
+            shield_center + aim_dir * (4 * unit) - shield_side * (14 * unit),
+        ]
+        shield_points = [(round(point.x), round(point.y)) for point in shield_points]
+        if blocking:
+            pygame.gfxdraw.filled_polygon(screen, shield_points, (31, 125, 151))
+        pygame.gfxdraw.aapolygon(screen, shield_points, shield_color)
+
     if not show_hud:
         return
 
@@ -857,6 +881,28 @@ def draw_projectile(screen, x, y, color, vx=0.0, vy=0.0):
     draw_aa_circle(screen, color, (ix, iy), PROJECTILE_RADIUS - 1, 2)
 
 
+@lru_cache(maxsize=1)
+def _make_block_field_surface():
+    return pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+
+
+def draw_block_fields(screen, fields):
+    if not fields:
+        return
+    overlay = _make_block_field_surface()
+    overlay.fill((0, 0, 0, 0))
+    for field in fields:
+        center = (round(field["x"]), round(field["y"]))
+        radius = round(field["radius"])
+        alpha = round(22 + 28 * min(1.0, field["remaining"] / 1.5))
+        pygame.draw.circle(overlay, (*field["color"], alpha), center, radius)
+        pygame.draw.circle(
+            overlay, (*field["color"], min(180, alpha * 4)),
+            center, radius, max(2, round(radius * 0.025)),
+        )
+    screen.blit(overlay, (0, 0))
+
+
 def draw_upgrade_art(surface, rect, upgrade_id, color):
     """Paint a compact, effect-specific neon illustration for an upgrade card."""
     x, y = rect.center
@@ -928,6 +974,35 @@ def draw_upgrade_art(surface, rect, upgrade_id, color):
         if upgrade_id == "tank":
             for dx in (-33, 33):
                 draw_aa_line(surface, color, (x + dx, y + 18), (x + dx, y - 18), 4)
+    elif upgrade_id in {
+            "reinforced_block", "quick_block", "reflective_block",
+            "repulse_block", "defender", "echo_block", "emp_block",
+            "empower_block", "resonance", "implosion", "supremacy",
+            "radar_shot", "shield_dash", "silence", "static_field",
+            "update_block", "saw_block", "shields_up", "supernova",
+            "tactical_reload", "teleport_block"}:
+        shield((x, y), 1.0 if upgrade_id != "repulse_block" else 1.18)
+        if upgrade_id in {"quick_block", "defender", "update_block"}:
+            pygame.draw.arc(
+                surface, pale, pygame.Rect(x - 37, y - 37, 74, 74),
+                math.pi * 0.15, math.pi * 1.65, 3,
+            )
+            draw_aa_line(surface, color, (x + 24, y - 27), (x + 36, y - 25), 3)
+        elif upgrade_id in {"reflective_block", "echo_block", "shields_up"}:
+            bullet((x + 37, y), 7, direction=(-1, 0))
+            draw_aa_line(surface, pale, (x + 24, y - 12), (x + 14, y), 2)
+            draw_aa_line(surface, pale, (x + 14, y), (x + 24, y + 12), 2)
+        elif upgrade_id in {"repulse_block", "emp_block", "resonance",
+                            "implosion", "supremacy", "radar_shot",
+                            "shield_dash", "silence", "static_field",
+                            "saw_block", "supernova", "tactical_reload",
+                            "teleport_block", "empower_block"}:
+            for angle in range(0, 360, 90):
+                dx, dy = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+                draw_aa_line(
+                    surface, color, (x + dx * 27, y + dy * 27),
+                    (x + dx * 43, y + dy * 43), 3,
+                )
     elif upgrade_id == "double_jump":
         draw_aa_line(surface, muted, (left + 28, bottom - 20), (right - 28, bottom - 20), 2)
         draw_aa_line(surface, color, (x - 37, y + 21), (x - 21, y - 10), 3)
@@ -1025,6 +1100,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
     my_id = None
     players = {}
     projectiles = {}
+    block_fields = []
     last_shot_time = 0.0
     last_shot_position = None
     next_join_time = 0.0
@@ -1177,6 +1253,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
             keys = pygame.key.get_pressed()
             dx = int(keys[pygame.K_d]) - int(keys[pygame.K_a])
             jump = bool(keys[pygame.K_SPACE])
+            block = bool(pygame.mouse.get_pressed()[2]) and phase == "playing"
             facing = 1
             me = players.get(my_id)
             if me is not None:
@@ -1187,7 +1264,8 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
             if my_id is not None:
                 try:
                     sock.sendto(json.dumps({
-                        "type": MSG_INPUT, "dx": dx, "jump": jump, "facing": facing,
+                        "type": MSG_INPUT, "dx": dx, "jump": jump,
+                        "block": block, "facing": facing,
                     }).encode("utf-8"), server_addr)
                 except OSError as error:
                     print(f"[CLIENT] input send error: {error}")
@@ -1281,6 +1359,8 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                             weapon_style = int(entry["weapon_style"])
                             round_streak = int(entry["round_streak"])
                             score_squares = int(entry["score_squares"])
+                            block_active = bool(entry["block_active"])
+                            block_ready = bool(entry["block_ready"])
                             vx, vy = float(entry["vx"]), float(entry["vy"])
                             if not math.isfinite(x) or not math.isfinite(y):
                                 continue
@@ -1294,6 +1374,8 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                                     eyes_style, mouth_style, weapon_style,
                                     round_streak,
                                     score_squares,
+                                    block_active,
+                                    block_ready,
                                 )
                             else:
                                 if (phase == previous_phase == "playing"
@@ -1312,6 +1394,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                                     eyes_style, mouth_style, weapon_style,
                                     round_streak,
                                     score_squares,
+                                    block_active, block_ready,
                                 )
                             if player_id == my_id:
                                 selected_color = color
@@ -1360,6 +1443,28 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                                         count, speed, size = 7, 130, 4
                                     particles.impact(x, y, projectile.color)
                                 del projectiles[projectile_id]
+                        block_fields = []
+                        for field in message.get("block_fields", []):
+                            field_x, field_y, radius, remaining = (
+                                float(field["x"]), float(field["y"]),
+                                float(field["radius"]), float(field["remaining"]),
+                            )
+                            field_color = tuple(field["color"])
+                            if (len(field_color) == 3
+                                    and all(
+                                        isinstance(channel, int)
+                                        and not isinstance(channel, bool)
+                                        and 0 <= channel <= 255
+                                        for channel in field_color
+                                    )
+                                    and all(math.isfinite(value) for value in (
+                                        field_x, field_y, radius, remaining,
+                                    ))):
+                                block_fields.append({
+                                    "x": field_x, "y": field_y,
+                                    "radius": radius, "remaining": remaining,
+                                    "color": field_color,
+                                })
                         last_state_time = now
                         if phase != previous_phase:
                             pending_upgrade = None
@@ -1381,6 +1486,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                 shot_position=last_shot_position,
             )
             draw_platform_reflections(scene, platforms, players, projectiles, now)
+            draw_block_fields(scene, block_fields)
             for player_id, remote in players.items():
                 x, y = remote.render_pos(now)
                 if remote.alive and (abs(remote.vx) > 25 or not remote.on_ground):
@@ -1412,6 +1518,8 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     weapon_style=remote.weapon_style,
                     hurt_at=remote.hurt_at,
                     render_scale=1.25,
+                    blocking=remote.block_active,
+                    block_ready=remote.block_ready,
                 )
             for projectile in projectiles.values():
                 x, y = projectile.render_pos(now)
@@ -1583,7 +1691,7 @@ def run_client(host="127.0.0.1", port=9999, name="player", color=None,
                     ))
                     
             hint = font.render(
-                "A/D — движение, Space — прыжок, ЛКМ — выстрел, Esc — выход",
+                "A/D — движение, Space — прыжок, ЛКМ — выстрел, ПКМ — блок, Esc — выход",
                 True, (119, 154, 177),
             )
             screen.blit(hint, (20, HEIGHT - 34))

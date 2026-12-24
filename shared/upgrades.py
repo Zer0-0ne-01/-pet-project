@@ -3,8 +3,8 @@
 import random
 
 from shared.config import (
-    PLAYER_MAX_HP, PROJECTILE_DAMAGE, PROJECTILE_SPEED, RELOAD_DURATION,
-    SHOOT_COOLDOWN,
+    BLOCK_COOLDOWN, BLOCK_DURATION, PLAYER_MAX_HP, PROJECTILE_DAMAGE,
+    PROJECTILE_SPEED, RELOAD_DURATION, SHOOT_COOLDOWN,
 )
 
 RARITY_WEIGHTS = {
@@ -149,6 +149,203 @@ UPGRADES = {
         "max_level": 3,
         "rarity": "Редкая",
     },
+    "reinforced_block": {
+        "name": "Укреплённый блок",
+        "description": "Блок длится дольше",
+        "stats": "+0.12с к длительности блока",
+        "block_duration_bonus": 0.12,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "quick_block": {
+        "name": "Быстрый блок",
+        "description": "Блок быстрее восстанавливается",
+        "stats": "-22% перезарядка блока",
+        "block_cooldown_multiplier": 0.78,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "reflective_block": {
+        "name": "Отражающий блок",
+        "description": "Блок отражает обычные снаряды обратно в противника",
+        "stats": "Отражение снарядов",
+        "reflect_projectiles": True,
+        "max_level": 1,
+        "rarity": "Редкая",
+    },
+    "repulse_block": {
+        "name": "Ударная волна",
+        "description": "Блок отталкивает находящихся рядом противников",
+        "stats": "+50% здоровье, +0.25с перезарядка блока",
+        "block_pulse_radius": 40.0,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.5,
+        "max_level": 3,
+        "rarity": "Редкая",
+    },
+    "defender": {
+        "name": "Защитник",
+        "description": "Улучшает блок и увеличивает запас здоровья",
+        "stats": "-30% перезарядка блока, +30% здоровье",
+        "max_health_bonus": 0.3,
+        "block_cooldown_multiplier": 0.7,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "echo_block": {
+        "name": "Эхо",
+        "description": "После блока с задержкой срабатывает дополнительный блок",
+        "stats": "+30% здоровье, +0.25с перезарядка блока",
+        "echo_block_count": 1,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.3,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "emp_block": {
+        "name": "ЭМИ",
+        "description": "Блок создаёт импульс, замедляющий ближайшие снаряды",
+        "stats": "+30% здоровье, +0.25с перезарядка блока",
+        "emp_block_radius": 100.0,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.3,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "empower_block": {
+        "name": "Усиление",
+        "description": "Блок усиливает ваш следующий выстрел",
+        "stats": "+0.25с перезарядка блока",
+        "empower_damage_bonus": 0.5,
+        "block_cooldown_addition": 0.25,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "resonance": {
+        "name": "Резонанс",
+        "description": "Блок замедляет ближайших противников",
+        "stats": "+30% здоровье, +0.25с перезарядка блока",
+        "resonance_radius": 100.0,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.3,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "implosion": {
+        "name": "Имплозия",
+        "description": "Блок притягивает врагов к вам",
+        "stats": "+50% здоровье, +0.25с перезарядка блока",
+        "implosion_force": 100.0,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.5,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "supremacy": {
+        "name": "Превосходство",
+        "description": "Блок наносит ближайшим врагам урон, зависящий от вашего здоровья",
+        "stats": "+30% здоровье, +0.25с перезарядка блока",
+        "supremacy_damage_ratio": 0.1,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.3,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "radar_shot": {
+        "name": "Радарный выстрел",
+        "description": "Блок автоматически выпускает снаряд в ближайшего врага",
+        "stats": "+30% здоровье, +0.25с перезарядка блока",
+        "radar_shot_count": 1,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.3,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "shield_dash": {
+        "name": "Рывок щитом",
+        "description": "Блок бросает вас вперёд и запускает дополнительный блок",
+        "stats": "+0.25с перезарядка блока",
+        "shield_dash_distance": 120.0,
+        "block_cooldown_addition": 0.25,
+        "echo_block_count": 1,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "silence": {
+        "name": "Тишина",
+        "description": "Блок временно не позволяет врагам рядом стрелять",
+        "stats": "+25% здоровье, +0.25с перезарядка блока",
+        "silence_radius": 100.0,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.25,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "static_field": {
+        "name": "Статическое поле",
+        "description": "Блок создаёт поле, замедляющее и повреждающее врагов",
+        "stats": "+0.25с перезарядка блока",
+        "static_field_radius": 80.0,
+        "block_cooldown_addition": 0.25,
+        "max_level": 3,
+        "rarity": "Необычная",
+    },
+    "update_block": {
+        "name": "Обновление",
+        "description": "Нанесение урона ускоряет восстановление блока",
+        "stats": "Попадание сокращает перезарядку блока",
+        "block_cooldown_on_hit": 0.35,
+        "max_level": 1,
+        "rarity": "Редкая",
+    },
+    "saw_block": {
+        "name": "Пила",
+        "description": "Блок поражает ближайших врагов энергетическими лезвиями",
+        "stats": "+30% здоровье, +0.25с перезарядка блока",
+        "saw_block_radius": 90.0,
+        "block_cooldown_addition": 0.25,
+        "max_health_bonus": 0.3,
+        "max_level": 3,
+        "rarity": "Редкая",
+    },
+    "shields_up": {
+        "name": "Щиты вверх",
+        "description": "Последний выстрел в магазине автоматически запускает блок",
+        "stats": "+0.5с перезарядка, +0.5с перезарядка блока",
+        "block_on_last_shot": True,
+        "cooldown_addition": 0.5,
+        "block_cooldown_addition": 0.5,
+        "max_level": 1,
+        "rarity": "Редкая",
+    },
+    "supernova": {
+        "name": "Сверхновая",
+        "description": "Блок притягивает и оглушает ближайших противников",
+        "stats": "+50% здоровье, +0.5с перезарядка блока",
+        "supernova_radius": 100.0,
+        "block_cooldown_addition": 0.5,
+        "max_health_bonus": 0.5,
+        "max_level": 3,
+        "rarity": "Редкая",
+    },
+    "tactical_reload": {
+        "name": "Тактическая перезарядка",
+        "description": "Блок мгновенно перезаряжает оружие",
+        "stats": "+0.25с перезарядка блока",
+        "tactical_reload": True,
+        "block_cooldown_addition": 0.25,
+        "max_level": 1,
+        "rarity": "Редкая",
+    },
+    "teleport_block": {
+        "name": "Телепорт",
+        "description": "Блок мгновенно перемещает вас вперёд",
+        "stats": "-30% перезарядка блока",
+        "teleport_distance": 100.0,
+        "block_cooldown_multiplier": 0.7,
+        "max_level": 3,
+        "rarity": "Редкая",
+    },
 }
 
 
@@ -196,6 +393,48 @@ def get_reload_duration(levels):
             upgrade_id, 0,
         )
     return max(0.1, (RELOAD_DURATION + addition) * multiplier)
+
+
+def get_block_duration(levels):
+    """Block window length, increased by block-duration upgrades."""
+    bonus = sum(
+        details.get("block_duration_bonus", 0) * levels.get(upgrade_id, 0)
+        for upgrade_id, details in UPGRADES.items()
+    )
+    return BLOCK_DURATION + bonus
+
+
+def get_block_cooldown(levels):
+    """Block cooldown after applying block-specific cooldown modifiers."""
+    addition = get_upgrade_value(levels, "block_cooldown_addition")
+    multiplier = 1.0
+    for upgrade_id, details in UPGRADES.items():
+        multiplier *= details.get("block_cooldown_multiplier", 1) ** levels.get(
+            upgrade_id, 0,
+        )
+    return max(0.2, (BLOCK_COOLDOWN + addition) * multiplier)
+
+
+def get_block_pulse_radius(levels):
+    return get_projectile_property(levels, "block_pulse_radius")
+
+
+def has_reflective_block(levels):
+    return has_upgrade_effect(levels, "reflect_projectiles")
+
+
+def has_upgrade(levels, upgrade_id):
+    return levels.get(upgrade_id, 0) > 0
+
+
+def get_upgrade_value(levels, property_name):
+    return get_projectile_property(levels, property_name)
+
+
+def get_block_cooldown_hit_reduction(levels):
+    return get_upgrade_value(levels, "block_cooldown_on_hit")
+
+
 
 
 def get_projectile_property(levels, property_name, default=0):

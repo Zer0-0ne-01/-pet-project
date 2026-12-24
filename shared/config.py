@@ -53,6 +53,8 @@ PLAYER_MAX_HP = 100
 MAGAZINE_SIZE = 3
 RELOAD_DURATION = 1.5
 EXPLOSION_RADIUS = 90.0
+BLOCK_DURATION = 0.32
+BLOCK_COOLDOWN = 2.0
 
 # --- UI: меню и HUD ---
 MENU_BG = (18, 18, 24)            # Темный фон меню
